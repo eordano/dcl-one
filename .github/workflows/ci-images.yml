@@ -20,7 +20,10 @@ on:
       - 'infra/containers/ci-images.nix'
       - 'infra/packages/bevy-explorer-native.nix'
       - 'infra/packages/librusty-v8.nix'
+      - 'infra/packages/sites.nix'
+      - 'infra/packages/ui-gallery.nix'
       - 'services/catalyst/rust-toolchain.toml'
+      - 'services/catalyst/Cargo.lock'
       - '.github/workflows/ci-images.yml'
       - 'tooling/ci-image-tag.py'
   pull_request:
@@ -30,7 +33,10 @@ on:
       - 'infra/containers/ci-images.nix'
       - 'infra/packages/bevy-explorer-native.nix'
       - 'infra/packages/librusty-v8.nix'
+      - 'infra/packages/sites.nix'
+      - 'infra/packages/ui-gallery.nix'
       - 'services/catalyst/rust-toolchain.toml'
+      - 'services/catalyst/Cargo.lock'
       - '.github/workflows/ci-images.yml'
       - 'tooling/ci-image-tag.py'
 
@@ -103,21 +109,32 @@ jobs:
             node --version
             pnpm --version
             python3 --version
+            python3 -c "import PIL"
             git --version
+            git lfs version
+            git config --get filter.lfs.smudge
             rg --version
-            if [ "${{ matrix.role }}" = rust ]; then
+            if [ "${{ matrix.role }}" = web ]; then
+              gcc --version
+              chromium --version
+              test -w /home/runner/.pnpm-store/v11/index.db
+            elif [ "${{ matrix.role }}" = rust ]; then
               rustc --version
+              /opt/rust-cranelift/bin/rustc --version
               cargo --version
+              test -f /opt/cargo-vendor/config.toml
               mold --version
               sccache --version
               postgres --version
               nats-server --version
             elif [ "${{ matrix.role }}" = bevy ]; then
               rustc --version
+              /opt/rust-cranelift/bin/rustc --version
               /opt/rust-wasm/bin/rustc --version
               wasm-bindgen --version
               wasm-opt --version
               clang --version
+              chromium --version
               mold --version
               sccache --version
               test -d "$CEF_PATH"

@@ -16,6 +16,8 @@ INPUTS = {
         'flake.nix',
         'flake.lock',
         'infra/containers/ci-images.nix',
+        'infra/packages/sites.nix',
+        'infra/packages/ui-gallery.nix',
     ),
     'rust': (
         'flake.nix',
@@ -23,6 +25,7 @@ INPUTS = {
         'infra/containers/ci-images.nix',
         'infra/packages/librusty-v8.nix',
         'services/catalyst/rust-toolchain.toml',
+        'services/catalyst/Cargo.lock',
     ),
     'bevy': (
         'flake.nix',

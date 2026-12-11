@@ -60,7 +60,10 @@
             inherit bevy-explorer;
             bevy-explorer-deps = bevy-explorer.deps;
             bevy-explorer-bevy = bevy-explorer.bevy;
-          } // import ./infra/containers/ci-images.nix { inherit (rust) pkgs; }));
+          } // import ./infra/containers/ci-images.nix {
+            inherit (rust) pkgs;
+            catalystVendorDir = self.packages.${system}.catalyst.cargoVendorDir;
+          }));
 
       checks.x86_64-linux.dev-service = import ./infra/dev/service-test {
         pkgs = import nixpkgs { system = "x86_64-linux"; overlays = [ pnpmOverlay ]; };
