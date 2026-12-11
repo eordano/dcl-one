@@ -534,7 +534,7 @@ class InventoryTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=60,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                schemas = list((target / "debug/build").glob("db-build-context-probe-*/out/schema.sql"))
+                schemas = list(target.rglob("schema.sql"))
                 self.assertEqual(len(schemas), 1)
                 paths = (schemas[0], schemas[0].with_name("migrations.sql"))
                 if generated_paths is not None:

@@ -1,25 +1,5 @@
 name: Creator Hub / CI
-# The entry point for the Creator Hub workspace (apps/creator-hub): it calls every other
-# creator-hub-*.yml workflow. Reusable workflows can't widen the token, so this grants the
-# most any of them needs and each job narrows it.
-#
-# Pull requests run it whatever they change, so its one required check, `Creator Hub CI`, always
-# reports: `changes` skips every job when nothing Creator Hub changed, and a path filter would
-# leave the check pending forever on the pull requests it filtered out.
-#
-# Pull requests build the desktop app for macOS, Windows and Linux only with the `ci:desktop`
-# label, and for Linux alone with the `ci:linux` label: add the label, then push or reopen. Main
-# builds all three; a manual run on another branch builds macOS and Windows.
-#
-# A pull request's test builds do not wait for the checks: its packages start after `changes` and
-# the pending comment, and its desktop build after its inspector package. Main and manual runs publish
-# to npm and can release, so there the packages and the desktop build wait for the checks and the
-# pre-release drop. Job dependencies cannot change with the event, so each path has its own jobs.
-#
-# A run publishes the installers as a pre-release only on main, and only when it is asked to: a
-# push whose pull request has the `release:creator-hub` label, or a manual run with `release` set.
-# Every other run builds the unsigned test installers and publishes nothing, so it needs no signing
-# secret. The npm packages do not use the label: they publish on every push to main.
+# Entry point for apps/creator-hub: lint + build-and-test in parallel, optional E2E, main releases.
 on:
   workflow_dispatch:
     inputs:
@@ -62,7 +42,6 @@ permissions:
 
 concurrency:
   group: creator-hub-ci-${{ github.ref }}
-  # A newer push cancels a branch's run, never main's: main's run may be mid-publish.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -80,8 +59,8 @@ jobs:
       e2e-inspector-specs: ${{ steps.plan.outputs.inspector-specs }}
       e2e-creator-hub-offline: ${{ steps.plan.outputs.creator-hub-offline }}
       e2e-creator-hub-live: ${{ steps.plan.outputs.creator-hub-live }}
-      release: ${{ steps.release.outputs.release }}
-      image-web: ${{ steps.images.outputs.web }}
+      release: ${{ steps.plan.outputs.release }}
+      image-web: ${{ steps.plan.outputs.image-web }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,14 +79,7 @@ jobs:
             library/ui
             library/shop
             library/web-core
-      - name: Resolve Nix-built CI image
-        id: images
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 tooling/ci-image-tag.py resolve web >> "$GITHUB_OUTPUT"
-      - name: Test the e2e selection
-        run: python3 -m unittest discover -s tooling/tests -p test_creator_hub_ci.py
-      - name: Which e2e does this change require?
+      - name: Resolve image, scope and release flag
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -116,44 +88,11 @@ jobs:
           ACTION: ${{ github.event.action }}
           EVENT_AT: ${{ github.event.pull_request.updated_at }}
           PR: ${{ github.event.pull_request.number }}
-        run: python3 tooling/creator-hub-ci.py plan
-      - name: Take the e2e label off the pushed commit
-        if: steps.plan.outputs.remove-label == 'true' && github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/ci%3Acreator-hub-e2e" --silent || true
-      - name: Report what e2e this change requires
-        if: >-
-          github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-          && github.actor != 'dependabot[bot]'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-          STATE: ${{ steps.plan.outputs.state }}
-          DESCRIPTION: ${{ steps.plan.outputs.description }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" --silent \
-            -f context='Creator Hub e2e' -f state="$STATE" -f description="$DESCRIPTION" \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          if [ "$STATE" = pending ]; then echo "::notice::$DESCRIPTION"; fi
-      - name: Point at the desktop build labels
-        if: github.event_name == 'pull_request' && steps.plan.outputs.creator-hub == 'true'
-        env:
-          DESKTOP: ${{ contains(github.event.pull_request.labels.*.name, 'ci:desktop') }}
-        run: |
-          if [ "$DESKTOP" != true ]; then
-            echo "::notice::The desktop builds run on main. Add the ci:desktop label to build the desktop app for macOS, Windows and Linux on this pull request, or ci:linux for Linux alone."
-          fi
-      # A push is one merged pull request, so its labels are read from the pushed commit. The
-      # labels are read when the job runs: a run started again after the label is added releases.
-      - name: Does this run release the installers?
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
           MANUAL: ${{ inputs.release }}
         run: |
+          python3 tooling/ci-image-tag.py resolve web | sed 's/^web=/image-web=/' >> "$GITHUB_OUTPUT"
+          python3 -m unittest discover -s tooling/tests -p test_creator_hub_ci.py
+          python3 tooling/creator-hub-ci.py plan
           release=false
           if [ "$GITHUB_REF" = refs/heads/main ]; then
             if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
@@ -161,103 +100,166 @@ jobs:
             elif [ "$GITHUB_EVENT_NAME" = push ]; then
               release=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
                 --jq 'any(.[]; .merged_at != null and any(.labels[]; .name == "release:creator-hub"))')
-              if [ "$release" != true ]; then
-                echo "::notice::This run does not publish the installers. To publish them, add the release:creator-hub label to a pull request before it merges, or start this workflow on main with release set."
-              fi
             fi
           fi
           echo "release=$release" >> "$GITHUB_OUTPUT"
-  # The test builds comment shows this run as in progress at once, and not built where the run
-  # ends without a build (.github/actions/creator-hub-test-builds/status.sh). Fork and Dependabot
-  # pull requests make no test builds, and their token cannot write the comment. Only a run's first
-  # attempt shows it as in progress: a re-run keeps the run's id, so it would set the results this
-  # run already published back to pending.
-  test_builds_pending:
-    name: test builds pending
-    needs: [ changes ]
-    if: >-
-      github.event_name == 'pull_request' && needs.changes.outputs.creator-hub == 'true'
-      && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
-      && github.run_attempt == 1
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            .github/actions/creator-hub-test-builds
-            .github/actions/bevy-explorer-ci-status
-          sparse-checkout-cone-mode: false
-      - name: Show this run as in progress
-        env:
-          STATE: pending
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          DESKTOP: ${{ contains(github.event.pull_request.labels.*.name, 'ci:desktop') || contains(github.event.pull_request.labels.*.name, 'ci:linux') }}
-        run: bash .github/actions/creator-hub-test-builds/status.sh
-  test_builds_ended:
-    name: test builds ended
-    needs: [ test_builds_pending, asset-packs-pr, inspector-pr, creator-hub-pr ]
-    # Also after a cancelled run or a failed pending job: no later run is sure to write the comment.
-    # The script writes only over the pending state of its own run.
-    if: ${{ always() && needs.test_builds_pending.result != 'skipped' }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            .github/actions/creator-hub-test-builds
-            .github/actions/bevy-explorer-ci-status
-          sparse-checkout-cone-mode: false
-      - name: Show the builds that this run did not make
-        env:
-          STATE: ended
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          INSPECTOR_CHANGED: ${{ needs.inspector-pr.outputs.changed }}
-          ASSET_PACKS_CHANGED: ${{ needs.asset-packs-pr.outputs.changed }}
-        run: bash .github/actions/creator-hub-test-builds/status.sh
-  build:
-    needs: [ changes ]
-    if: needs.changes.outputs.creator-hub == 'true'
-    uses: ./.github/workflows/creator-hub-build.yml
-    with:
-      image-web: ${{ needs.changes.outputs.image-web }}
+
   lint:
-    needs: [ changes ]
+    needs: changes
     if: needs.changes.outputs.creator-hub == 'true'
-    uses: ./.github/workflows/creator-hub-lint.yml
-    with:
-      image-web: ${{ needs.changes.outputs.image-web }}
-  typechecking:
-    needs: [ changes, build ]
-    uses: ./.github/workflows/creator-hub-typechecking.yml
-    with:
-      image-web: ${{ needs.changes.outputs.image-web }}
-  tests:
-    needs: [ changes, build ]
-    uses: ./.github/workflows/creator-hub-tests.yml
-    with:
-      image-web: ${{ needs.changes.outputs.image-web }}
+    runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.changes.outputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/creator-hub
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/creator-hub-setup
+        with:
+          in-container: 'true'
+      - name: Lint and format
+        run: |
+          make lint & p1=$!
+          make format & p2=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          exit "$status"
+
+  build-and-test:
+    name: Build, typecheck and test
+    needs: changes
+    if: needs.changes.outputs.creator-hub == 'true'
+    runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.changes.outputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/creator-hub
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/creator-hub-setup
+        with:
+          in-container: 'true'
+      - name: Restore build cache
+        id: build-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            apps/creator-hub/packages/asset-packs/dist
+            apps/creator-hub/packages/asset-packs/bin
+            apps/creator-hub/packages/asset-packs/catalog.json
+            apps/creator-hub/packages/inspector/dist
+            apps/creator-hub/packages/inspector/public
+            apps/creator-hub/packages/inspector/src/lib/data-layer/proto/gen
+            apps/creator-hub/packages/creator-hub/main/dist
+            apps/creator-hub/packages/creator-hub/preload/dist
+            apps/creator-hub/packages/creator-hub/renderer/dist
+          key: >-
+            ${{ runner.os }}-build-v2-${{ hashFiles(
+              'apps/creator-hub/packages/asset-packs/src/**',
+              'apps/creator-hub/packages/asset-packs/scripts/**',
+              'apps/creator-hub/packages/asset-packs/tsconfig*.json',
+              'apps/creator-hub/packages/asset-packs/package.json',
+              'apps/creator-hub/packages/inspector/src/**',
+              'library/ui/apps/creatorHub.ts',
+              'library/ui/assets/**',
+              'library/ui/components/**',
+              'library/ui/foundations/**',
+              'library/ui/hooks/**',
+              'library/ui/apps/shop/**',
+              'library/ui/apps/sites/**',
+              'library/ui/index.ts',
+              'library/ui/css-modules.d.ts',
+              'library/ui/text-styles.ts',
+              'library/ui/content.helpers.ts',
+              'library/ui/link.helpers.ts',
+              'library/ui/package.json',
+              'library/shop/**',
+              'library/web-core/**',
+              'apps/creator-hub/packages/inspector/build.js',
+              'apps/creator-hub/packages/inspector/build-externals.js',
+              'apps/creator-hub/packages/inspector/scripts/**',
+              'apps/creator-hub/packages/inspector/tsconfig*.json',
+              'apps/creator-hub/packages/inspector/package.json',
+              'apps/creator-hub/packages/inspector/public/index.html',
+              'apps/creator-hub/packages/inspector/agents/bevy/src/**',
+              'apps/creator-hub/packages/inspector/agents/bevy/package.json',
+              'apps/creator-hub/packages/creator-hub/main/**',
+              'apps/creator-hub/packages/creator-hub/preload/**',
+              'apps/creator-hub/packages/creator-hub/renderer/**',
+              'apps/creator-hub/packages/creator-hub/shared/**',
+              'apps/creator-hub/packages/creator-hub/types/**',
+              'apps/creator-hub/packages/creator-hub/package.json',
+              'apps/creator-hub/packages/zip-extract/**',
+              'apps/creator-hub/pnpm-lock.yaml',
+              'apps/creator-hub/pnpm-workspace.yaml',
+              'apps/creator-hub/Makefile',
+              'apps/creator-hub/tsconfig.one-ui.json',
+              '.github/actions/creator-hub-setup/action.yml') }}
+      - name: Build, typecheck and run unit tests
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
+          REQUIRE_COLLIDER_MODELS: '1'
+        run: |
+          if [ "${{ steps.build-cache.outputs.cache-hit }}" != "true" ]; then
+            git lfs pull --include 'apps/creator-hub/packages/asset-packs/packs/**,library/ui/assets/**,library/ui/apps/sites/assets/**,library/ui/foundations/**'
+            make protoc
+            make build-asset-packs
+            make build-inspector
+            pnpm --dir packages/creator-hub run --parallel '/^build:(main|preload|renderer)$/'
+          else
+            git lfs pull --include 'apps/creator-hub/packages/asset-packs/packs/smart_items/assets/invisible_*/*_collider.glb'
+          fi
+          pnpm -r --workspace-concurrency=4 run typecheck & p1=$!
+          (
+            pnpm --dir packages/asset-packs run test
+            pnpm --dir packages/creator-hub run test:main
+            pnpm --dir packages/creator-hub run test:preload
+            pnpm --dir packages/creator-hub run test:shared
+            pnpm --dir packages/creator-hub run test:renderer
+          ) & p2=$!
+          (cd packages/inspector && node ../../scripts/rolldown.js vitest run) & p3=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          wait "$p3" || status=1
+          exit "$status"
+      - name: Upload build artifacts for E2E
+        if: needs.changes.outputs.e2e == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: creator-hub-build
+          path: |
+            apps/creator-hub/packages/asset-packs/dist
+            apps/creator-hub/packages/asset-packs/bin
+            apps/creator-hub/packages/asset-packs/catalog.json
+            apps/creator-hub/packages/inspector/dist
+            apps/creator-hub/packages/inspector/public
+            apps/creator-hub/packages/inspector/src/lib/data-layer/proto/gen
+            apps/creator-hub/packages/creator-hub/main/dist
+            apps/creator-hub/packages/creator-hub/preload/dist
+            apps/creator-hub/packages/creator-hub/renderer/dist
+          if-no-files-found: error
+          retention-days: 3
+
   e2e:
-    needs: [ changes, build ]
+    needs: [changes, build-and-test]
     if: needs.changes.outputs.e2e == 'true'
     uses: ./.github/workflows/creator-hub-e2e.yml
     with:
@@ -270,47 +272,20 @@ jobs:
       CREATOR_HUB_E2E_PRIVATE_KEY: ${{ secrets.CREATOR_HUB_E2E_PRIVATE_KEY }}
       CREATOR_HUB_E2E_NAME: ${{ secrets.CREATOR_HUB_E2E_NAME }}
       CREATOR_HUB_E2E_LAND: ${{ secrets.CREATOR_HUB_E2E_LAND }}
-  e2e-status:
-    name: e2e status
-    needs: [ changes, e2e ]
-    if: >-
-      always() && github.event_name == 'pull_request' && needs.changes.outputs.e2e == 'true'
-      && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
-    runs-on: ubuntu-26.04
-    permissions:
-      statuses: write
-    steps:
-      - name: Report the e2e result
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-          RESULT: ${{ needs.e2e.result }}
-        run: |
-          case "$RESULT" in
-            success) state=success description=Passed ;;
-            cancelled) state=error description='Cancelled or timed out' ;;
-            skipped) state=error description='Not run: an earlier job failed' ;;
-            *) state=failure description="Failed ($RESULT)" ;;
-          esac
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" --silent \
-            -f context='Creator Hub e2e' -f state="$state" -f description="$description" \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
   drop_pre_release:
     name: drop pre-release
-    needs: [ changes, lint, typechecking, tests ]
+    needs: [changes, lint, build-and-test]
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/creator-hub-drop.yml
     secrets:
       CREATOR_HUB_RELEASES_APP_PRIVATE_KEY: ${{ secrets.CREATOR_HUB_RELEASES_APP_PRIVATE_KEY }}
     with:
-      # dry-run == false only on a release run (`changes` decides)
       dry-run: ${{ needs.changes.outputs.release != 'true' }}
-      # Before the build only unfinished pre-releases go (no `creator-hub@X.Y.Z` tag here), so this
-      # run can rebuild that version. A finished one, possibly awaiting promote approval, stays.
       unfinished-only: true
+
   asset-packs:
-    needs: [ drop_pre_release ]
+    needs: drop_pre_release
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/creator-hub-asset-packs.yml
     secrets:
@@ -318,8 +293,9 @@ jobs:
       SDK_TEAM_AWS_REGION: ${{ secrets.SDK_TEAM_AWS_REGION }}
       SDK_TEAM_S3_BASE_URL: ${{ secrets.SDK_TEAM_S3_BASE_URL }}
       SDK_TEAM_S3_BUCKET: ${{ secrets.SDK_TEAM_S3_BUCKET }}
+
   inspector:
-    needs: [ asset-packs ]
+    needs: asset-packs
     uses: ./.github/workflows/creator-hub-inspector.yml
     secrets:
       SDK_TEAM_AWS_REGION: ${{ secrets.SDK_TEAM_AWS_REGION }}
@@ -329,12 +305,11 @@ jobs:
       asset_packs_s3_bucket_key: ${{ needs.asset-packs.outputs.s3_bucket_key }}
       asset_packs_version: ${{ needs.asset-packs.outputs.version }}
       asset_packs_changed: ${{ needs.asset-packs.outputs.changed == 'true' }}
+
   creator-hub:
-    needs: [ changes, inspector ]
-    # The builds of main (macOS, Windows and Linux) and of manual runs (macOS and Windows).
+    needs: [changes, inspector]
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/creator-hub-desktop.yml
-    # Keep the non-signing secrets and inputs in sync with creator-hub-pr.
     secrets:
       CREATOR_HUB_RELEASES_APP_PRIVATE_KEY: ${{ secrets.CREATOR_HUB_RELEASES_APP_PRIVATE_KEY }}
       ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
@@ -355,76 +330,27 @@ jobs:
       VITE_SEGMENT_INSPECTOR_API_KEY: ${{ secrets.VITE_SEGMENT_INSPECTOR_API_KEY }}
       WINDOWS_CREDENTIAL_ID_SIGNER: ${{ secrets.WINDOWS_CREDENTIAL_ID_SIGNER }}
     with:
-      # dry-run == false only on a release run (`changes` decides)
       dry-run: ${{ needs.changes.outputs.release != 'true' }}
       inspector_s3_bucket_key: ${{ needs.inspector.outputs.s3_bucket_key }}
       inspector_version: ${{ needs.inspector.outputs.version }}
       inspector_changed: ${{ needs.inspector.outputs.changed == 'true' }}
       macos-windows: true
       linux: ${{ github.ref == 'refs/heads/main' }}
-  # The pull request path (see the top). The `ci:desktop` label builds macOS, Windows and Linux;
-  # the `ci:linux` label builds Linux alone.
-  asset-packs-pr:
-    name: asset-packs
-    # After the pending comment, so that a fast build never writes its result under it. A pending
-    # job that was skipped or that failed does not stop the builds.
-    needs: [ changes, test_builds_pending ]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.creator-hub == 'true' }}
-    uses: ./.github/workflows/creator-hub-asset-packs.yml
-    secrets:
-      SDK_TEAM_AWS_REGION: ${{ secrets.SDK_TEAM_AWS_REGION }}
-      SDK_TEAM_S3_BASE_URL: ${{ secrets.SDK_TEAM_S3_BASE_URL }}
-      SDK_TEAM_S3_BUCKET: ${{ secrets.SDK_TEAM_S3_BUCKET }}
-  inspector-pr:
-    name: inspector
-    needs: [ asset-packs-pr ]
-    if: ${{ !cancelled() && needs.asset-packs-pr.result == 'success' }}
-    uses: ./.github/workflows/creator-hub-inspector.yml
-    secrets:
-      SDK_TEAM_AWS_REGION: ${{ secrets.SDK_TEAM_AWS_REGION }}
-      SDK_TEAM_S3_BASE_URL: ${{ secrets.SDK_TEAM_S3_BASE_URL }}
-      SDK_TEAM_S3_BUCKET: ${{ secrets.SDK_TEAM_S3_BUCKET }}
-    with:
-      asset_packs_s3_bucket_key: ${{ needs.asset-packs-pr.outputs.s3_bucket_key }}
-      asset_packs_version: ${{ needs.asset-packs-pr.outputs.version }}
-      asset_packs_changed: ${{ needs.asset-packs-pr.outputs.changed == 'true' }}
-  creator-hub-pr:
-    name: creator-hub
-    needs: [ inspector-pr ]
-    if: ${{ !cancelled() && needs.inspector-pr.result == 'success' && github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'ci:desktop') || contains(github.event.pull_request.labels.*.name, 'ci:linux')) }}
-    uses: ./.github/workflows/creator-hub-desktop.yml
-    # Keep these non-signing secrets and inputs in sync with creator-hub.
-    secrets:
-      SDK_TEAM_AWS_REGION: ${{ secrets.SDK_TEAM_AWS_REGION }}
-      SDK_TEAM_S3_BASE_URL: ${{ secrets.SDK_TEAM_S3_BASE_URL }}
-      SDK_TEAM_S3_BUCKET: ${{ secrets.SDK_TEAM_S3_BUCKET }}
-      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-      VITE_ALLOWED_EXTERNAL_ORIGINS: ${{ secrets.VITE_ALLOWED_EXTERNAL_ORIGINS }}
-      VITE_SEGMENT_CREATORS_HUB_API_KEY: ${{ secrets.VITE_SEGMENT_CREATORS_HUB_API_KEY }}
-      VITE_SEGMENT_INSPECTOR_API_KEY: ${{ secrets.VITE_SEGMENT_INSPECTOR_API_KEY }}
-    with:
-      dry-run: true
-      inspector_s3_bucket_key: ${{ needs.inspector-pr.outputs.s3_bucket_key }}
-      inspector_version: ${{ needs.inspector-pr.outputs.version }}
-      inspector_changed: ${{ needs.inspector-pr.outputs.changed == 'true' }}
-      macos-windows: ${{ contains(github.event.pull_request.labels.*.name, 'ci:desktop') }}
-      linux: true
-  # Older finished pre-releases go only once the new one is fully published, which is kept. A run
-  # that fails part-way leaves the previous pre-release in place, still promotable.
+
   prune_pre_releases:
     name: prune pre-releases
-    needs: [ changes, creator-hub ]
+    needs: [changes, creator-hub]
     uses: ./.github/workflows/creator-hub-drop.yml
     secrets:
       CREATOR_HUB_RELEASES_APP_PRIVATE_KEY: ${{ secrets.CREATOR_HUB_RELEASES_APP_PRIVATE_KEY }}
     with:
       dry-run: ${{ needs.changes.outputs.release != 'true' }}
       keep: ${{ needs.creator-hub.outputs.version }}
+
   result:
     name: Creator Hub CI
     if: always()
-    needs: [ changes, build, lint, typechecking, tests, e2e, drop_pre_release, asset-packs, inspector, creator-hub, asset-packs-pr, inspector-pr, creator-hub-pr, prune_pre_releases ]
+    needs: [changes, lint, build-and-test, e2e, drop_pre_release, asset-packs, inspector, creator-hub, prune_pre_releases]
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
     permissions: {}
     steps:

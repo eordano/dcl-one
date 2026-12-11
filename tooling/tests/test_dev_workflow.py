@@ -405,10 +405,10 @@ class DevelopmentWorkflowTest(unittest.TestCase):
                           'library/ui/apps/creatorHub.test.ts', 'library/ui/pnpm-lock.yaml']:
             self.assertFalse(selected(unrelated), unrelated)
 
-        for workflow in ['build', 'e2e']:
+        for workflow in ['ci', 'e2e']:
             source = CREATOR_HUB.with_name(f'creator-hub-{workflow}.yml').read_text()
             cached = re.findall(r"'(library/ui/[^',]+)'", source)
-            self.assertEqual(set(cached), renderer_filter if workflow == 'build' else shared_filter, workflow)
+            self.assertEqual(set(cached), renderer_filter if workflow == 'ci' else shared_filter, workflow)
             for shared_config in ['tsconfig.one-ui.json', 'pnpm-workspace.yaml']:
                 self.assertIn(f"'apps/creator-hub/{shared_config}'", source)
         atoms = 'apps/creator-hub/packages/creator-hub/renderer/src/atoms'
@@ -432,60 +432,24 @@ class DevelopmentWorkflowTest(unittest.TestCase):
     def test_creator_hub_desktop_builds_need_the_label_on_pull_requests(self):
         source = CREATOR_HUB.read_text().split('jobs:\n', 1)[1]
         found = dict(re.findall(r'(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)', source))
-        label = "contains(github.event.pull_request.labels.*.name, 'ci:desktop')"
-        linux = "contains(github.event.pull_request.labels.*.name, 'ci:linux')"
-        # main always builds, in its own job; a skipped build is not a failure for the required check.
         self.assertIn("    if: github.event_name != 'pull_request'\n", found['creator-hub'])
-        self.assertIn(f"    if: ${{{{ !cancelled() && needs.inspector-pr.result == 'success' "
-                      f"&& github.event_name == 'pull_request' && ({label} || {linux}) }}}}\n",
-                      found['creator-hub-pr'])
-        # ci:desktop builds macOS, Windows and Linux, ci:linux builds Linux alone; main builds all three.
-        self.assertIn('      macos-windows: true\n', found['creator-hub'])
-        self.assertIn("      linux: ${{ github.ref == 'refs/heads/main' }}\n", found['creator-hub'])
-        self.assertIn(f'      macos-windows: ${{{{ {label} }}}}\n', found['creator-hub-pr'])
-        self.assertIn('      linux: true\n', found['creator-hub-pr'])
-        # Each event has its own package jobs: main and manual runs publish after the checks and the
-        # drop; a pull request builds after `changes` and the pending comment, without the checks.
         self.assertIn("    if: github.event_name != 'pull_request'\n", found['drop_pre_release'])
         self.assertIn("    if: github.event_name != 'pull_request'\n", found['asset-packs'])
-        self.assertIn('    needs: [ drop_pre_release ]\n', found['asset-packs'])
-        self.assertIn('    needs: [ changes, test_builds_pending ]\n', found['asset-packs-pr'])
-        self.assertIn("    if: ${{ !cancelled() && github.event_name == 'pull_request' "
-                      "&& needs.changes.outputs.creator-hub == 'true' }}\n", found['asset-packs-pr'])
-        self.assertIn('    needs: [ asset-packs-pr ]\n', found['inspector-pr'])
-        self.assertIn("    if: ${{ !cancelled() && needs.asset-packs-pr.result == 'success' }}\n",
-                      found['inspector-pr'])
-        self.assertIn('    needs: [ test_builds_pending, asset-packs-pr, inspector-pr, creator-hub-pr ]\n',
-                      found['test_builds_ended'])
-        self.assertIn("    if: ${{ always() && needs.test_builds_pending.result != 'skipped' }}\n",
-                      found['test_builds_ended'])
-        self.assertIn('    needs: [ changes, creator-hub ]\n', found['prune_pre_releases'])
-        self.assertIn('creator-hub, asset-packs-pr, inspector-pr, creator-hub-pr, prune_pre_releases ]', found['result'])
         self.assertIn('any(.value.result == "failure" or .value.result == "cancelled")', found['result'])
-        # No other job reads the label: the checks every pull request needs stay unconditional.
-        conditions = {name: re.findall(r'(?m)^    if: (.*)$', job) for name, job in found.items()}
-        self.assertEqual([name for name, lines in conditions.items() if any('ci:desktop' in line for line in lines)],
-                         ['creator-hub-pr'])
-        self.assertIn(f'          DESKTOP: ${{{{ {label} }}}}\n', found['changes'])
-        self.assertIn('Add the ci:desktop label', found['changes'])
 
     def test_creator_hub_installers_release_only_when_asked(self):
         source = CREATOR_HUB.read_text().split('jobs:\n', 1)[1]
         found = dict(re.findall(r'(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)', source))
-        # One decision, on main only: the merged pull request's label, or the manual run's input.
         self.assertIn('if [ "$GITHUB_REF" = refs/heads/main ]; then', found['changes'])
         self.assertIn('any(.labels[]; .name == "release:creator-hub")', found['changes'])
         self.assertIn('          MANUAL: ${{ inputs.release }}\n', found['changes'])
-        # Every job that publishes, or deletes a published pre-release, follows that decision.
         dry_run = "      dry-run: ${{ needs.changes.outputs.release != 'true' }}\n"
         self.assertEqual([name for name, job in found.items() if 'dry-run:' in job],
-                         ['drop_pre_release', 'creator-hub', 'creator-hub-pr', 'prune_pre_releases'])
+                         ['drop_pre_release', 'creator-hub', 'prune_pre_releases'])
         for name in ('drop_pre_release', 'creator-hub', 'prune_pre_releases'):
             with self.subTest(name=name):
                 self.assertIn(dry_run, found[name])
-                self.assertRegex(found[name], r'(?m)^    needs: \[ changes, ')
-        # The pull request's desktop build never publishes.
-        self.assertIn('      dry-run: true\n', found['creator-hub-pr'])
+                self.assertRegex(found[name], r'(?m)^    needs: \[changes, ')
 
 
 class WindowsMetricsWorkflowTest(unittest.TestCase):

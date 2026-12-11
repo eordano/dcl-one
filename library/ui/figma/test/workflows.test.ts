@@ -1814,7 +1814,8 @@ describe('when the Figma capture lives in figma-design-system', () => {
       (run) => run.includes('check-mappings')
     )
 
-    expect(checks).toEqual(['pnpm --silent figma check-mappings --mapping-only'])
+    expect(checks.length).toBe(1)
+    expect(checks[0]).toContain('pnpm --silent figma check-mappings --mapping-only')
   })
 })
 

@@ -53,6 +53,14 @@ runs:
           apps/creator-hub/packages/creator-hub/.electron-vendors.cache.json
         key: ${{ runner.os }}-pnpm-nodemodules-${{ hashFiles('apps/creator-hub/pnpm-lock.yaml', 'apps/creator-hub/pnpm-workspace.yaml', 'apps/creator-hub/packages/inspector/agents/bevy/pnpm-lock.yaml', 'apps/creator-hub/packages/inspector/agents/bevy/pnpm-workspace.yaml', 'apps/creator-hub/packages/zip-extract/**', '.github/actions/creator-hub-setup/action.yml') }}
 
+    - name: Install workspace dependencies
+      if: steps.cache-node-modules.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: apps/creator-hub
+      env:
+        PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      run: make install
+
     - name: Read protoc version from Makefile
       id: protoc-version
       if: inputs.cache-protoc == 'true'

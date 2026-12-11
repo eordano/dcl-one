@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
 import { killProcessTree, parsePsOutput, processTree } from '../src/modules/process-tree';
@@ -25,6 +26,15 @@ const PS_OUTPUT = [
 function isRunning(pid: number): boolean {
   try {
     process.kill(pid, 0);
+    if (process.platform === 'linux') {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const state = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0];
+        if (state === 'Z') return false;
+      } catch {
+        return false;
+      }
+    }
     return true;
   } catch {
     return false;

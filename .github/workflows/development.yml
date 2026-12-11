@@ -119,7 +119,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_UNSTABLE_CODEGEN_BACKEND: 'true'
-      CARGO_PROFILE_DEV_CODEGEN_BACKEND: cranelift
       FOUNDATION_DEV_STARTUP_TIMEOUT: '120'
       FOUNDATION_DEV_DISPOSABLE_POSTGRES: '1'
     steps:
@@ -133,7 +132,15 @@ jobs:
             cp /opt/cargo-vendor/config.toml "$HOME/.cargo/config.toml"
             echo "Using pre-vendored Cargo crates from /opt/cargo-vendor"
           fi
-          printf '\n[profile.dev.package.rind]\ncodegen-backend = "llvm"\n' >> "$HOME/.cargo/config.toml"
+          cat >> "$HOME/.cargo/config.toml" <<'EOF'
+
+          [profile.dev]
+          codegen-backend = "llvm"
+          [profile.dev.package."*"]
+          codegen-backend = "cranelift"
+          [profile.dev.package.rind]
+          codegen-backend = "llvm"
+          EOF
       - name: Verify the exact public ENet source pin
         if: matrix.shard == 1
         run: python3 tooling/enet-provenance.py
@@ -249,7 +256,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_UNSTABLE_CODEGEN_BACKEND: 'true'
-      CARGO_PROFILE_DEV_CODEGEN_BACKEND: cranelift
       FOUNDATION_DEV_STARTUP_TIMEOUT: '1800'
       FOUNDATION_PLAY_WAIT_SECONDS: '1800'
       GH_TOKEN: ${{ github.token }}
@@ -263,7 +269,15 @@ jobs:
           if [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
             cp /opt/cargo-vendor/config.toml "$HOME/.cargo/config.toml"
           fi
-          printf '\n[profile.dev.package.rind]\ncodegen-backend = "llvm"\n' >> "$HOME/.cargo/config.toml"
+          cat >> "$HOME/.cargo/config.toml" <<'EOF'
+
+          [profile.dev]
+          codegen-backend = "llvm"
+          [profile.dev.package."*"]
+          codegen-backend = "cranelift"
+          [profile.dev.package.rind]
+          codegen-backend = "llvm"
+          EOF
       - name: Fetch embedded assets from Git LFS
         run: git lfs pull --include="$ERROR_PAGE_LFS,library/ui/apps/sites/assets/**" --exclude=''
       - name: Identify Rust build inputs

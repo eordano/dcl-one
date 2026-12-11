@@ -61,18 +61,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/creator-hub-setup
-        id: setup
         with:
           in-container: 'true'
 
-      - name: install
-        if: steps.setup.outputs.node-modules-cache-hit != 'true'
-        run: make install
-        env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-
-      # Provides index.html + copied runtime assets; the JS bundle is rebuilt below.
-      - uses: ./.github/actions/creator-hub-download-build
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: creator-hub-build
+          path: apps/creator-hub
 
       - name: Cache inspector dev bundle
         id: inspector-dev-bundle
@@ -128,17 +124,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/creator-hub-setup
-        id: setup
 
-      - name: install
-        if: steps.setup.outputs.node-modules-cache-hit != 'true'
-        run: make install
-        env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-
-      - uses: ./.github/actions/creator-hub-download-build
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          include-creator-hub: 'true'
+          name: creator-hub-build
+          path: apps/creator-hub
 
       - name: install playwright chromium
         run: pnpm exec playwright install chromium
@@ -185,18 +176,13 @@ jobs:
         if: env.HAS_LIVE_SECRETS == 'true'
       - uses: ./.github/actions/creator-hub-setup
         if: env.HAS_LIVE_SECRETS == 'true'
-        id: setup
 
-      - name: install
-        if: env.HAS_LIVE_SECRETS == 'true' && steps.setup.outputs.node-modules-cache-hit != 'true'
-        run: make install
-        env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-
-      - uses: ./.github/actions/creator-hub-download-build
+      - name: Download build artifacts
         if: env.HAS_LIVE_SECRETS == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          include-creator-hub: 'true'
+          name: creator-hub-build
+          path: apps/creator-hub
 
       - name: install playwright chromium
         if: env.HAS_LIVE_SECRETS == 'true'
