@@ -116,7 +116,7 @@ class EngineCacheTests(unittest.TestCase):
             self.write(path, 'changed HUD')
         self.assertEqual(engine_key, artifact.engine_inputs(self.root))
         self.assertNotEqual(full_key, artifact.inputs(self.root))
-        for path in ('rust-toolchain.toml', *artifact.INPUTS,
+        for path in ('rust-toolchain.toml', *artifact.ENGINE_INPUTS,
                      artifact.SOURCE + 'src/lib.rs', artifact.SOURCE + 'Cargo.lock',
                      artifact.PROTO + 'decentraland/example.proto',
                      artifact.SOURCE + 'deploy/web/engine/gpu_cache.js'):

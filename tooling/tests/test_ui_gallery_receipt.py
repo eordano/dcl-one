@@ -502,8 +502,8 @@ class WorkflowTest(unittest.TestCase):
                 self.assertTrue(roots <= set(scope), roots - set(scope))
 
     def test_the_scanned_build_and_the_nix_build_use_the_same_node_major(self):
-        library = (ROOT / '.github/workflows/ui-library.yml').read_text().split('\n  library:\n', 1)[1]
-        ci = re.search(r'node-version: (\d+)', library)[1]
+        ci_images = (ROOT / 'infra/containers/ci-images.nix').read_text()
+        ci = re.search(r'pkgs\.nodejs_(\d+)', ci_images)[1]
         nix = set(re.findall(r'nodejs-slim_(\d+)', (ROOT / 'infra/packages/ui-gallery.nix').read_text()))
         self.assertEqual(nix, {ci})
         sites = (ROOT / 'infra/packages/sites.nix').read_text()

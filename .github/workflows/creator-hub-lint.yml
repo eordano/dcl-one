@@ -1,8 +1,14 @@
 name: Lint
-on: [ workflow_call ]
+on:
+  workflow_call:
+    inputs:
+      image-web:
+        type: string
+        required: true
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: creator-hub-lint-${{ github.ref }}
@@ -16,6 +22,11 @@ defaults:
 jobs:
   lint:
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ inputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check the test builds comment script
@@ -23,12 +34,18 @@ jobs:
         run: bash .github/actions/creator-hub-test-builds/test-section.sh
       - uses: ./.github/actions/creator-hub-setup
         id: setup
-
+        with:
+          in-container: 'true'
       - name: install
         if: steps.setup.outputs.node-modules-cache-hit != 'true'
         run: pnpm install --frozen-lockfile
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-
-      - run: make lint
-      - run: make format
+      - name: lint and format
+        run: |
+          make lint & p1=$!
+          make format & p2=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          exit "$status"

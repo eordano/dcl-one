@@ -58,6 +58,7 @@ permissions:
   pull-requests: write
   statuses: write
   id-token: write
+  packages: read
 
 concurrency:
   group: creator-hub-ci-${{ github.ref }}
@@ -71,6 +72,7 @@ jobs:
       contents: read
       pull-requests: write
       statuses: write
+      packages: read
     outputs:
       creator-hub: ${{ steps.plan.outputs.creator-hub }}
       e2e: ${{ steps.plan.outputs.run }}
@@ -79,6 +81,7 @@ jobs:
       e2e-creator-hub-offline: ${{ steps.plan.outputs.creator-hub-offline }}
       e2e-creator-hub-live: ${{ steps.plan.outputs.creator-hub-live }}
       release: ${{ steps.release.outputs.release }}
+      image-web: ${{ steps.images.outputs.web }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,6 +91,7 @@ jobs:
           sparse-checkout: |
             .github
             tooling
+            infra/containers
             apps/creator-hub/packages/inspector/test/e2e
             apps/creator-hub/packages/creator-hub/renderer
             apps/creator-hub/packages/creator-hub/e2e
@@ -95,6 +99,11 @@ jobs:
             library/ui
             library/shop
             library/web-core
+      - name: Resolve Nix-built CI image
+        id: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tooling/ci-image-tag.py resolve web >> "$GITHUB_OUTPUT"
       - name: Test the e2e selection
         run: python3 -m unittest discover -s tooling/tests -p test_creator_hub_ci.py
       - name: Which e2e does this change require?
@@ -228,21 +237,30 @@ jobs:
     needs: [ changes ]
     if: needs.changes.outputs.creator-hub == 'true'
     uses: ./.github/workflows/creator-hub-build.yml
+    with:
+      image-web: ${{ needs.changes.outputs.image-web }}
   lint:
     needs: [ changes ]
     if: needs.changes.outputs.creator-hub == 'true'
     uses: ./.github/workflows/creator-hub-lint.yml
+    with:
+      image-web: ${{ needs.changes.outputs.image-web }}
   typechecking:
-    needs: [ build ]
+    needs: [ changes, build ]
     uses: ./.github/workflows/creator-hub-typechecking.yml
+    with:
+      image-web: ${{ needs.changes.outputs.image-web }}
   tests:
-    needs: [ build ]
+    needs: [ changes, build ]
     uses: ./.github/workflows/creator-hub-tests.yml
+    with:
+      image-web: ${{ needs.changes.outputs.image-web }}
   e2e:
     needs: [ changes, build ]
     if: needs.changes.outputs.e2e == 'true'
     uses: ./.github/workflows/creator-hub-e2e.yml
     with:
+      image-web: ${{ needs.changes.outputs.image-web }}
       inspector: ${{ needs.changes.outputs.e2e-inspector == 'true' }}
       inspector-specs: ${{ needs.changes.outputs.e2e-inspector-specs }}
       creator-hub-offline: ${{ needs.changes.outputs.e2e-creator-hub-offline == 'true' }}

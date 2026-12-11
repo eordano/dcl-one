@@ -71,8 +71,7 @@
         required: false
         default: ''
 concurrency:
-  group: bevy-explorer-ci-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.ref }}
-  # Main runs finish; runs started meanwhile wait as one pending run (the newest replaces it).
+  group: bevy-explorer-ci-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.sha || github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
 name: Bevy Explorer / CI
 jobs:
@@ -158,6 +157,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      packages: read
     outputs:
       clippy: ${{ steps.plan.outputs.clippy }}
       test: ${{ steps.plan.outputs.test }}
@@ -169,8 +169,15 @@ jobs:
       native-matrix: ${{ steps.plan.outputs.native-matrix == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
       images: ${{ steps.consumers.outputs.images }}
       held: ${{ steps.plan.outputs.held }}
+      image-bevy: ${{ steps.ci-images.outputs.bevy }}
+      image-web: ${{ steps.ci-images.outputs.web }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Resolve Nix-built CI images
+        id: ci-images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tooling/ci-image-tag.py resolve bevy web >> "$GITHUB_OUTPUT"
       # Offline. Cargo takes each patched source from this repository by `rev`: every `rev` in Cargo.toml
       # and Cargo.lock must be the one a source.toml records.
       - name: Check the pinned revisions of the patched sources
@@ -218,52 +225,28 @@ jobs:
     needs:
       - changes
   test:
-    name: Test Suite
+    name: Test Suite (Linux)
     needs:
       - changes
       - scene-runtime
     if: ${{ needs.changes.outputs.test == 'true' && (needs.changes.outputs.native-matrix == 'true' || github.actor != 'dependabot[bot]') }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ (needs.changes.outputs.native-matrix == 'true' && github.actor != 'dependabot[bot]') && fromJSON('["windows-2025",
-          "ubuntu-24.04", "macos-15"]') || fromJSON('["ubuntu-24.04"]') }}
-    runs-on: ${{ matrix.os == 'windows-2025' && (vars.RUNNER_WINDOWS_16CORE || 'windows-2025-16core')
-      || matrix.os == 'ubuntu-24.04' && (vars.RUNNER_LINUX_X86_UBUNTU_24_04_16CORE || 'ubuntu-24.04-16core')
-      || matrix.os == 'macos-15' && (vars.RUNNER_MACOS_XLARGE || 'macos-15-xlarge')
-      || matrix.os }}
+    runs-on: ${{ vars.RUNNER_LINUX_X86_UBUNTU_24_04_16CORE || 'ubuntu-24.04-16core' }}
+    container:
+      image: ${{ needs.changes.outputs.image-bevy }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     concurrency:
-      group: ${{ github.workflow }}-test-${{ matrix.os }}-${{ github.ref }}
+      group: ${{ github.workflow }}-test-linux-${{ github.ref }}
       cancel-in-progress: true
     env:
-      # Use system Git for LiveKit's libyuv submodule; libgit2's macOS TLS fetch can fail.
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       SCCACHE_GHA_ENABLED: 'true'
-      SCCACHE_GHA_VERSION: dcl-bevy-windows-v1
+      SCCACHE_GHA_VERSION: dcl-bevy-test-linux-v2
+      SCCACHE_IDLE_TIMEOUT: '0'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Reserve disk space on the hosted Linux runner
-        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
-        working-directory: .
-        run: |-
-          avail=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
-          if [ "${avail:-0}" -lt 100 ]; then
-            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup
-          fi
-          df -h /
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
-        with:
-          toolchain: 1.99.1
-      # The tool reads TOML with the standard library of Python 3.11 or later. This step runs before
-      # the tool steps: it replaces PKG_CONFIG_PATH, which the FFmpeg step sets on macOS.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-      # The upstream commit of Bevy comes from the cache that the daily upstream workflow saves on
-      # main; the tool fetches the commit when the cache does not hold it. The cache directory is
-      # relative to the workspace and the key names no system, so each system restores the archive
-      # that the Linux job saves.
       - name: Identify the upstream commits
         id: bases
         working-directory: .
@@ -275,97 +258,11 @@ jobs:
           key: bevy-explorer-patch-bases-${{ steps.bases.outputs.key }}
           restore-keys: |
             bevy-explorer-patch-bases-
-          # Without this input a Windows job reads only archives that a Windows job saved.
           enableCrossOsArchive: true
-      # The Bevy crate tests below build this tree as path dependencies; it is written before the
-      # file times are restored, so an unchanged tree keeps its cached times.
       - name: Rebuild the patched Bevy tree
         env:
           DCL_PATCHED_SOURCES_CACHE: ${{ github.workspace }}/.cache/patched-sources
-        run: python "$GITHUB_WORKSPACE/tooling/patched-sources.py" materialise bevy
-      - name: Install protoc from the flake
-        if: runner.os == 'Linux'
-        uses: ./.github/actions/bevy-explorer-tools
-      - name: Keep the verified protoc archive in the Actions cache
-        if: runner.os != 'Linux' && matrix.os != 'self-hosted-windows'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/protoc-archive
-          key: bevy-protoc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/bevy-explorer/install-protoc.py') }}
-      - name: Install protoc
-        if: runner.os != 'Linux' && matrix.os != 'self-hosted-windows'
-        env:
-          PROTOC_ARCHIVE_CACHE: ${{ runner.temp }}/protoc-archive
-        run: python ../../../apps/bevy-explorer/install-protoc.py
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo python3 ../../../apps/bevy-explorer/install-linux-deps.py \
-            libasound2-dev libudev-dev ninja-build clang curl pkg-config \
-            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev \
-            libssl-dev libx11-dev libgl1-mesa-dev mesa-vulkan-drivers libxext-dev \
-            libglib2.0-dev libdrm-dev libgbm-dev libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev
-      - name: Install clang for webrtc-sys
-        if: runner.os == 'Linux'
-        uses: ./.github/actions/bevy-explorer-clang
-      - name: Install ffmpeg from the flake
-        if: runner.os == 'macOS'
-        uses: ./.github/actions/bevy-explorer-tools
-        with:
-          package: bevy-ffmpeg
-      - name: install ffmpeg deps (windows)
-        if: runner.os == 'windows' && matrix.os != 'self-hosted-windows'
-        run: |
-          # Prefer the standalone LLVM install (stable across runner image rolls); fall back to the VS-bundled Clang toolset, whose version moves with the image and has produced opaque bindgen structs on rollover.
-          $vsLlvm = "$(& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath)\VC\Tools\LLVM\x64\bin"
-          $libclang = @("C:\Program Files\LLVM\bin", $vsLlvm) | Where-Object { Test-Path "$_\libclang.dll" } | Select-Object -First 1
-          if (-not $libclang) { throw "libclang.dll not found (checked standalone LLVM and VS Clang toolset)" }
-          Write-Host "Using LIBCLANG_PATH=$libclang"
-          Add-Content $env:GITHUB_ENV "LIBCLANG_PATH=$libclang`n"
-          $ffUrl = "https://github.com/GyanD/codexffmpeg/releases/download/6.0/ffmpeg-6.0-full_build-shared.7z"
-          for ($i = 1; $i -le 3; $i++) {
-            try { Invoke-WebRequest $ffUrl -OutFile ffmpeg-6.0-full_build-shared.7z; break }
-            catch { if ($i -eq 3) { throw }; Write-Host "ffmpeg download failed (attempt $i), retrying..."; Start-Sleep -Seconds 5 }
-          }
-          # The release tag can get a different file. Accept only the archive with this digest.
-          $ffSha256 = "a852648944cdf4ce3aeebf16d750a036fe67ab657b82eb43f9f7fdcc7bef3af7"
-          $ffActual = (Get-FileHash ffmpeg-6.0-full_build-shared.7z -Algorithm SHA256).Hash.ToLower()
-          if ($ffActual -ne $ffSha256) { throw "ffmpeg archive has SHA-256 $ffActual, expected $ffSha256" }
-          7z x ffmpeg-6.0-full_build-shared.7z
-          mkdir ffmpeg
-          mv ffmpeg-*/* ffmpeg/
-          if (-not (Test-Path "ffmpeg\include")) { throw "ffmpeg headers missing after extract (ffmpeg\include not found)" }
-          Add-Content $env:GITHUB_ENV "FFMPEG_DIR=${pwd}\ffmpeg`n"
-          Add-Content $env:GITHUB_PATH "${pwd}\ffmpeg\bin`n"
-        shell: pwsh
-      - name: Install ninja (macos)
-        if: runner.os == 'macos'
-        run: brew install ninja
-      - name: Keep the exported CEF distribution in the Actions cache
-        id: cef
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.local/share/cef
-          key: bevy-cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/bevy-explorer/install-cef.py') }}
-      - name: Export CEF distribution
-        shell: bash
-        run: |
-          if [ "${{ steps.cef.outputs.cache-hit }}" != true ]; then
-            python3 "$GITHUB_WORKSPACE/apps/bevy-explorer/install-cef.py" "$HOME/.local/share/cef"
-          fi
-          # GITHUB_ENV/GITHUB_PATH reach native processes verbatim: on windows the git-bash
-          # $HOME (/c/Users/...) would resolve as C:\c\Users\... — write windows paths there.
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            echo "CEF_PATH=$(cygpath -w "$HOME/.local/share/cef")" >> "$GITHUB_ENV"
-            cygpath -w "$HOME/.local/share/cef" >> "$GITHUB_PATH"
-          else
-            echo "CEF_PATH=$HOME/.local/share/cef" >> "$GITHUB_ENV"
-          fi
-          if [ "$RUNNER_OS" = "Linux" ]; then echo "LD_LIBRARY_PATH=$HOME/.local/share/cef:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"; fi
-      # The cache key reads the environment the tool steps exported: CC and CXX, PKG_CONFIG_PATH,
-      # CEF_PATH. Restored before them, a cache whose fingerprints name the previous paths would
-      # match exactly, never be saved again, and every run would rebuild the native build scripts
-      # and their dependents.
+        run: python3 "$GITHUB_WORKSPACE/tooling/patched-sources.py" materialise bevy
       - name: Identify the native build cache
         id: target-cache-key
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" key --lane test
@@ -387,43 +284,15 @@ jobs:
         run: |
           python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" restore target
           mkdir -p target/cargo-messages
-      # Scope RUSTC_WRAPPER to compilation so the dependency-cache key stays unchanged.
-      - name: Restore the Windows compiler cache tool
-        id: compiler-cache-tool
-        if: runner.os == 'Windows'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.tool_cache }}/sccache/0.19.0
-          key: bevy-sccache-tool-${{ runner.os }}-${{ runner.arch }}-0.19.0
-      - name: Install the optional Windows compiler cache
-        id: compiler-cache
-        if: runner.os == 'Windows'
-        continue-on-error: true
-        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.19.0
-          disable_annotations: true
-      - name: Save the Windows compiler cache tool
-        if: runner.os == 'Windows' && steps.compiler-cache.outcome == 'success' && steps.compiler-cache-tool.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.tool_cache }}/sccache/0.19.0
-          key: ${{ steps.compiler-cache-tool.outputs.cache-primary-key }}
-      # Every cargo call of a native job writes its messages to target/cargo-messages: the prune keeps only the units they name.
       - name: Test the texture decoder boundaries
         run: |
+          if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
           cargo test --manifest-path ../../../library/vendor/basisu/Cargo.toml --locked --lib --target-dir target \
             --no-run --message-format=json-render-diagnostics > target/cargo-messages/basisu.jsonl
           cargo test --manifest-path ../../../library/vendor/basisu/Cargo.toml --locked --lib --target-dir target
-      # the patched Bevy crates are git dependencies, not workspace members, so `cargo test --all`
-      # never compiles their tests, and cargo tests a non-member with dev-dependencies only from
-      # its own workspace. Only this job rebuilds that workspace, at ../bevy. It has no lock file:
-      # it starts from this one, so the crates.io dependencies both share keep their versions.
-      # These are the crates the explorer patches for KTX2 and glTF loading and for animation
-      # transitions, with the features the explorer enables on them, and `bevy_pbr`, whose skinning
-      # the explorer patches: a run of its own, so its dependencies add no feature to the first three.
       - name: Test the patched Bevy crates
         run: |
+          if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
           cp Cargo.lock ../bevy/Cargo.lock
           cargo test --manifest-path ../bevy/Cargo.toml -p bevy_image -p bevy_gltf -p bevy_animation -p bevy_transform --lib \
             --features bevy_gltf/dds,bevy_gltf/bevy_animation,bevy_image/ktx2,bevy_image/zstd --target-dir target/fork-tests \
@@ -434,23 +303,16 @@ jobs:
             --no-run --message-format=json-render-diagnostics > target/cargo-messages/fork-tests-pbr.jsonl
           cargo test --manifest-path ../bevy/Cargo.toml -p bevy_pbr --lib --target-dir target/fork-tests
       - name: Take the scene runtime from its job
-        if: runner.os == 'Linux'
         uses: ./.github/actions/bevy-explorer-scene-runtime
         with:
           place: --native
       - name: Run the native test suite
         env:
           DCL_TEST_REQUIRE_SCENE_HOST_SANDBOX: '1'
-          RUSTC_WRAPPER: ${{ runner.os == 'Windows' && steps.compiler-cache.outcome == 'success' && 'sccache' || '' }}
         run: |
-          # Reports belong to this run, including when an older target was restored.
           rm -rf target/cargo-timings
-          # Build both the sidecar and its tests with the embedded runtime on Linux.
-          runtime_features=()
-          if [ "$RUNNER_OS" = Linux ]; then
-            runtime_features=(--features dcl_deno_ipc/embed-scene-runtime)
-          fi
-          # The dcl_deno_ipc integration test makes Cargo build the sidecar in this invocation.
+          if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
+          runtime_features=(--features dcl_deno_ipc/embed-scene-runtime)
           if ! cargo test --all "${runtime_features[@]}" --profile ci-test --locked --timings --no-run --message-format=json-render-diagnostics > target/cargo-messages/native-tests.jsonl; then
             [ -n "${RUSTC_WRAPPER:-}" ] || exit 1
             export RUSTC_WRAPPER=
@@ -459,7 +321,6 @@ jobs:
           python3 "$GITHUB_WORKSPACE/tooling/dev-regressions.py" --bevy-artifacts target/cargo-messages/native-tests.jsonl
           cargo test --all "${runtime_features[@]}" --profile ci-test --locked -- --test-threads=1
       - name: Test environment and shadow shader pipelines
-        if: runner.os == 'Linux'
         env:
           WGPU_BACKEND: vulkan
         run: |
@@ -473,7 +334,6 @@ jobs:
           grep -Fx 'test skinned_pipelines_test::skinned_meshes_draw_with_computed_skin_matrices ... ok' "$RUNNER_TEMP/explorer-shader-tests.log"
           grep -Fx 'test post_processing_pipelines_test::post_processing_variants_compile_and_draw ... ok' "$RUNNER_TEMP/explorer-shader-tests.log"
       - name: Test imposter shader switching
-        if: runner.os == 'Linux'
         env:
           WGPU_BACKEND: vulkan
         run: |
@@ -483,7 +343,6 @@ jobs:
             | tee "$RUNNER_TEMP/explorer-imposter-shader-test.log"
           grep -Fx 'test debug_imposters::tests::debug_imposter_colors_render ... ok' "$RUNNER_TEMP/explorer-imposter-shader-test.log"
       - name: Test scene material emission
-        if: runner.os == 'Linux'
         env:
           WGPU_BACKEND: vulkan
         run: |
@@ -493,7 +352,6 @@ jobs:
             | tee "$RUNNER_TEMP/explorer-scene-material-shader-test.log"
           grep -Fx 'test test::blended_emission_takes_the_alpha_once ... ok' "$RUNNER_TEMP/explorer-scene-material-shader-test.log"
       - name: Test particle shader pipelines
-        if: runner.os == 'Linux'
         env:
           WGPU_BACKEND: vulkan
         run: |
@@ -506,56 +364,258 @@ jobs:
           grep -Fx 'test plugin::tests::every_simulate_pipeline_variant_compiles ... ok' "$RUNNER_TEMP/explorer-particle-shader-tests.log"
           grep -Fx 'test plugin::tests::a_moving_emitter_leaves_an_even_trail_on_the_gpu ... ok' "$RUNNER_TEMP/explorer-particle-shader-tests.log"
       - name: Test the avatar renderer binary
-        # The node's profile-image renderer. The bin needs its feature, which `cargo test --all` does not enable;
-        # this is the feature set apps/bevy-explorer/build-avatar-render.py ships. Linux only, as the node is.
-        if: runner.os == 'Linux'
         run: |
+          if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
           cargo test -p decentra-bevy --no-default-features --features=avatar_render --bin avatar_render --profile ci-test --locked --no-run --message-format=json-render-diagnostics \
             > target/cargo-messages/avatar-render.jsonl
           cargo test -p decentra-bevy --no-default-features --features=avatar_render --bin avatar_render --profile ci-test --locked
       - name: Test the satellite renderer binary
-        if: runner.os == 'Linux'
         run: |
+          if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
           cargo test -p decentra-bevy --no-default-features --features=satellite_capture --bin satellite_capture --profile ci-test --locked --no-run --message-format=json-render-diagnostics \
             > target/cargo-messages/satellite-capture.jsonl
           cargo test -p decentra-bevy --no-default-features --features=satellite_capture --bin satellite_capture --profile ci-test --locked
-      - name: Use Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-      - name: Test Explorer UI enums
-        run: node --test crates/dcl_js/src/modules/RestrictedActions.test.cjs
       - name: Test Explorer routes against the gateway
-        if: runner.os == 'Linux'
         run: |
           set -o pipefail
           python3 "$GITHUB_WORKSPACE/tooling/bevy-test-bin.py" target/cargo-messages/native-tests.jsonl common \
             gateway::gateway_tests::gateway_routes_match_deployment -- --ignored --exact \
             | tee "$RUNNER_TEMP/explorer-gateway-routes.log"
-          # Cargo succeeds when an exact filter matches zero tests.
           grep -Fx 'test gateway::gateway_tests::gateway_routes_match_deployment ... ok' "$RUNNER_TEMP/explorer-gateway-routes.log"
-      - name: Test the web driver
-        # The web driver against the runner's Chrome: real input through the DevTools pipe into the
-        # HUD's test commands, with the app frame out of and in the page's process. (A comment
-        # between steps would extend the native test step as tooling/dev-regressions.py reads it.)
+      - name: Build the benchmark runner
+        run: |
+          if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
+          if ! cargo build --package benchmark --release --locked --message-format=json-render-diagnostics > target/cargo-messages/benchmark.jsonl; then
+            export RUSTC_WRAPPER=
+            cargo build --package benchmark --release --locked --message-format=json-render-diagnostics > target/cargo-messages/benchmark.jsonl
+          fi
+      - name: Record compiler cache stats
+        if: always()
+        run: sccache --show-stats --stats-format=json > target/sccache-stats.json || true
+      - name: Upload the benchmark runner
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bevy-explorer-benchmark-linux-amd64-${{ github.sha }}
+          path: rendering/bevy-explorer/source/target/release/benchmark
+          if-no-files-found: error
+          retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 7 }}
+      - name: Upload native compilation timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bevy-explorer-native-timings-Linux-X64-${{ github.sha }}
+          path: |
+            rendering/bevy-explorer/source/target/cargo-timings/*.html
+            rendering/bevy-explorer/source/target/sccache-stats.json
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Record the path dependencies' file times for the cache
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
+        run: python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" record target
+      - name: Prune the native build cache
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
+        run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" prune target
+      - name: Save the native build cache
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rendering/bevy-explorer/source/target/
+          key: ${{ steps.target-cache-key.outputs.key }}
+    defaults:
+      run:
+        working-directory: rendering/bevy-explorer/source
+        shell: bash
+    timeout-minutes: 60
+
+  # Node & Chromium web-driver tests run in parallel beside the Linux Rust test suite.
+  js-tests:
+    name: Explorer JS and WebDriver tests
+    needs: [changes]
+    if: ${{ needs.changes.outputs.test == 'true' && (needs.changes.outputs.native-matrix == 'true' || github.actor != 'dependabot[bot]') }}
+    runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ needs.changes.outputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: rendering/bevy-explorer/source
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run Explorer JS and WebDriver tests
         env:
           DCL_WEB_DRIVER_REQUIRE_CHROME: '1'
-        run: node --test local-harness/web-driver/driver.test.mjs
-      - name: Test scene information
-        run: node --test crates/dcl_js/src/modules/Scene.test.cjs
-      - name: Test scene signed fetch
-        run: node --test crates/dcl_js/src/modules/SignedFetch.test.cjs
-      - name: Test scene credits
-        run: node --test crates/dcl_js/src/modules/SceneCredits.test.cjs
-      - name: Test scene topic messaging
-        run: node --test crates/dcl_js/src/modules/CommsApi.test.cjs
-      - name: Test LiveKit browser bindings
-        run: node --test crates/comms/livekit_web_bindings.test.mjs
-      - name: Test scene request routing
-        run: node --test react-web/e2e/scene-routes.test.mjs
+        run: |
+          node --test \
+            crates/dcl_js/src/modules/RestrictedActions.test.cjs \
+            crates/dcl_js/src/modules/Scene.test.cjs \
+            crates/dcl_js/src/modules/SignedFetch.test.cjs \
+            crates/dcl_js/src/modules/SceneCredits.test.cjs \
+            crates/dcl_js/src/modules/CommsApi.test.cjs \
+            crates/comms/livekit_web_bindings.test.mjs \
+            react-web/e2e/scene-routes.test.mjs \
+            local-harness/web-driver/driver.test.mjs
+
+  # Cross-platform native tests (Windows + macOS): run on main/manual runs and opt-in PR labels.
+  test-cross:
+    name: Test Suite (${{ matrix.os }})
+    needs:
+      - changes
+      - scene-runtime
+    if: >-
+      needs.changes.outputs.test == 'true' && github.actor != 'dependabot[bot]' &&
+      (github.event_name != 'pull_request' ||
+       contains(github.event.pull_request.labels.*.name, 'ci:macos') ||
+       contains(github.event.pull_request.labels.*.name, 'ci:cross-platform'))
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    runs-on: >-
+      ${{ matrix.os == 'windows-2025' && (vars.RUNNER_WINDOWS_16CORE || 'windows-2025-16core')
+       || (vars.RUNNER_MACOS_XLARGE || 'macos-15-xlarge') }}
+    concurrency:
+      group: ${{ github.workflow }}-test-${{ matrix.os }}-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_VERSION: dcl-bevy-windows-v1
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
+        with:
+          toolchain: 1.99.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Identify the upstream commits
+        id: bases
+        working-directory: .
+        run: echo "key=$(grep -hE '^[[:space:]]*(upstream|commit|url)[[:space:]]*=' rendering/bevy-explorer/patches/*/source.toml | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+      - name: Restore the upstream commits
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/patched-sources
+          key: bevy-explorer-patch-bases-${{ steps.bases.outputs.key }}
+          restore-keys: |
+            bevy-explorer-patch-bases-
+          enableCrossOsArchive: true
+      - name: Rebuild the patched Bevy tree
+        env:
+          DCL_PATCHED_SOURCES_CACHE: ${{ github.workspace }}/.cache/patched-sources
+        run: python "$GITHUB_WORKSPACE/tooling/patched-sources.py" materialise bevy
+      - name: Keep the verified protoc archive in the Actions cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/protoc-archive
+          key: bevy-protoc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/bevy-explorer/install-protoc.py') }}
+      - name: Install protoc
+        env:
+          PROTOC_ARCHIVE_CACHE: ${{ runner.temp }}/protoc-archive
+        run: python ../../../apps/bevy-explorer/install-protoc.py
+      - name: Install ffmpeg from the flake
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/bevy-explorer-tools
+        with:
+          package: bevy-ffmpeg
+      - name: install ffmpeg deps (windows)
+        if: runner.os == 'Windows'
+        run: |
+          $vsLlvm = "$(& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath)\VC\Tools\LLVM\x64\bin"
+          $libclang = @("C:\Program Files\LLVM\bin", $vsLlvm) | Where-Object { Test-Path "$_\libclang.dll" } | Select-Object -First 1
+          if (-not $libclang) { throw "libclang.dll not found (checked standalone LLVM and VS Clang toolset)" }
+          Write-Host "Using LIBCLANG_PATH=$libclang"
+          Add-Content $env:GITHUB_ENV "LIBCLANG_PATH=$libclang`n"
+          $ffUrl = "https://github.com/GyanD/codexffmpeg/releases/download/6.0/ffmpeg-6.0-full_build-shared.7z"
+          for ($i = 1; $i -le 3; $i++) {
+            try { Invoke-WebRequest $ffUrl -OutFile ffmpeg-6.0-full_build-shared.7z; break }
+            catch { if ($i -eq 3) { throw }; Write-Host "ffmpeg download failed (attempt $i), retrying..."; Start-Sleep -Seconds 5 }
+          }
+          $ffSha256 = "a852648944cdf4ce3aeebf16d750a036fe67ab657b82eb43f9f7fdcc7bef3af7"
+          $ffActual = (Get-FileHash ffmpeg-6.0-full_build-shared.7z -Algorithm SHA256).Hash.ToLower()
+          if ($ffActual -ne $ffSha256) { throw "ffmpeg archive has SHA-256 $ffActual, expected $ffSha256" }
+          7z x ffmpeg-6.0-full_build-shared.7z
+          mkdir ffmpeg
+          mv ffmpeg-*/* ffmpeg/
+          if (-not (Test-Path "ffmpeg\include")) { throw "ffmpeg headers missing after extract (ffmpeg\include not found)" }
+          Add-Content $env:GITHUB_ENV "FFMPEG_DIR=${pwd}\ffmpeg`n"
+          Add-Content $env:GITHUB_PATH "${pwd}\ffmpeg\bin`n"
+        shell: pwsh
+      - name: Install ninja (macos)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+      - name: Keep the exported CEF distribution in the Actions cache
+        id: cef
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/cef
+          key: bevy-cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/bevy-explorer/install-cef.py') }}
+      - name: Export CEF distribution
+        shell: bash
+        run: |
+          if [ "${{ steps.cef.outputs.cache-hit }}" != true ]; then
+            python3 "$GITHUB_WORKSPACE/apps/bevy-explorer/install-cef.py" "$HOME/.local/share/cef"
+          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            echo "CEF_PATH=$(cygpath -w "$HOME/.local/share/cef")" >> "$GITHUB_ENV"
+            cygpath -w "$HOME/.local/share/cef" >> "$GITHUB_PATH"
+          else
+            echo "CEF_PATH=$HOME/.local/share/cef" >> "$GITHUB_ENV"
+          fi
+      - name: Identify the native build cache
+        id: target-cache-key
+        run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" key --lane test
+      - name: Restore the native build cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rendering/bevy-explorer/source/target/
+          key: ${{ steps.target-cache-key.outputs.key }}
+          restore-keys: ${{ steps.target-cache-key.outputs.restore-keys }}
+      - name: Let the v8 build script restore its library after a partial cache match
+        if: steps.target-cache.outputs.cache-hit != 'true'
+        run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" v8-guard target
+      - name: Restore the path dependencies' cached file times
+        run: |
+          python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" restore target
+          mkdir -p target/cargo-messages
+      - name: Install the optional Windows compiler cache
+        id: compiler-cache
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.19.0
+          disable_annotations: true
+      - name: Run the native test suite
+        env:
+          DCL_TEST_REQUIRE_SCENE_HOST_SANDBOX: '1'
+          RUSTC_WRAPPER: ${{ runner.os == 'Windows' && steps.compiler-cache.outcome == 'success' && 'sccache' || '' }}
+        run: |
+          rm -rf target/cargo-timings
+          if ! cargo test --all --profile ci-test --locked --timings --no-run --message-format=json-render-diagnostics > target/cargo-messages/native-tests.jsonl; then
+            [ -n "${RUSTC_WRAPPER:-}" ] || exit 1
+            export RUSTC_WRAPPER=
+            cargo test --all --profile ci-test --locked --timings --no-run --message-format=json-render-diagnostics > target/cargo-messages/native-tests.jsonl
+          fi
+          python3 "$GITHUB_WORKSPACE/tooling/dev-regressions.py" --bevy-artifacts target/cargo-messages/native-tests.jsonl
+          cargo test --all --profile ci-test --locked -- --test-threads=1
       - name: Build the benchmark runner
-        # performance-testing uses the Windows and macOS binaries from main on the laptops
-        # and the Linux binary to assemble the report.
         env:
           RUSTC_WRAPPER: ${{ runner.os == 'Windows' && steps.compiler-cache.outcome == 'success' && 'sccache' || '' }}
         run: |
@@ -563,8 +623,6 @@ jobs:
             export RUSTC_WRAPPER=
             cargo build --package benchmark --release --locked --message-format=json-render-diagnostics > target/cargo-messages/benchmark.jsonl
           fi
-      - name: Record the path dependencies' file times for the cache
-        run: python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" record target
       - name: Name the benchmark runner
         id: benchmark
         run: |
@@ -578,35 +636,14 @@ jobs:
           path: rendering/bevy-explorer/source/target/release/benchmark${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
           retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 7 }}
-      - name: Record Windows compiler cache results
-        if: always() && runner.os == 'Windows' && steps.compiler-cache.outcome == 'success'
-        run: sccache --show-stats --stats-format=json > target/sccache-stats.json
-      - name: Upload native compilation timings
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bevy-explorer-native-timings-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          path: |
-            rendering/bevy-explorer/source/target/cargo-timings/*.html
-            rendering/bevy-explorer/source/target/sccache-stats.json
-          if-no-files-found: ignore
-          retention-days: 7
-      # Main saves an entry for each change of the workspace. A pull request of this repository
-      # saves one only when the restored entry was not built for its dependencies: its later
-      # pushes restore that one. A pull request from a fork saves none.
+      - name: Record the path dependencies' file times for the cache
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
+        run: python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" record target
       - name: Prune the native build cache
-        if: >-
-          github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !startsWith(steps.target-cache.outputs.cache-matched-key, steps.target-cache-key.outputs.dependencies)))
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" prune target
       - name: Save the native build cache
-        if: >-
-          github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !startsWith(steps.target-cache.outputs.cache-matched-key, steps.target-cache-key.outputs.dependencies)))
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -827,18 +864,10 @@ jobs:
       # saves one only when the restored entry was not built for its dependencies: its later
       # pushes restore that one. A pull request from a fork saves none.
       - name: Prune the native build cache
-        if: >-
-          github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !startsWith(steps.target-cache.outputs.cache-matched-key, steps.target-cache-key.outputs.dependencies)))
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" prune target
       - name: Save the native build cache
-        if: >-
-          github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !startsWith(steps.target-cache.outputs.cache-matched-key, steps.target-cache-key.outputs.dependencies)))
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -890,28 +919,18 @@ jobs:
     if: needs.changes.outputs.clippy == 'true'
     name: Clippy
     runs-on: ${{ vars.RUNNER_LINUX_X86_UBUNTU_24_04 || 'ubuntu-24.04' }}
+    container:
+      image: ${{ needs.changes.outputs.image-bevy }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     env:
       CARGO_INCREMENTAL: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_VERSION: dcl-bevy-clippy-v2
+      SCCACHE_IDLE_TIMEOUT: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Reserve disk space on the hosted Linux runner
-        # Check artifacts and the restored cache take a fraction of the runner's free space;
-        # removing the SDKs takes a minute.
-        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
-        working-directory: .
-        run: |-
-          avail=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
-          if [ "${avail:-0}" -lt 40 ]; then
-            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup
-          fi
-          df -h /
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
-        with:
-          toolchain: 1.99.1
-      - run: rustup component add clippy
-      # `common`'s tests include a shader from the patched Bevy tree; restored and written as in the Test Suite.
-      # The tool needs the runner's python3 at 3.11 or later and exits with a message on an older one. No
-      # setup-python here: it rewrites PKG_CONFIG_PATH, which the native build cache key tracks.
       - name: Identify the upstream commits
         id: bases
         working-directory: .
@@ -927,17 +946,6 @@ jobs:
         env:
           DCL_PATCHED_SOURCES_CACHE: ${{ github.workspace }}/.cache/patched-sources
         run: python3 "$GITHUB_WORKSPACE/tooling/patched-sources.py" materialise bevy
-      - name: Install protoc from the flake
-        uses: ./.github/actions/bevy-explorer-tools
-      - name: Install Linux build dependencies
-        run: |
-          sudo python3 ../../../apps/bevy-explorer/install-linux-deps.py \
-            libasound2-dev libudev-dev ninja-build clang curl pkg-config \
-            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev \
-            libglib2.0-dev libdrm-dev libgbm-dev libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev
-      - name: Install clang for webrtc-sys
-        uses: ./.github/actions/bevy-explorer-clang
-      # After the tool steps: the key reads the environment they export (see the Test Suite).
       - name: Identify the native build cache
         id: target-cache-key
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" key --lane clippy
@@ -956,37 +964,22 @@ jobs:
         run: |
           python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" restore target
           mkdir -p target/cargo-messages
-      - run: cargo clippy --locked --workspace --all-targets --message-format=json-render-diagnostics -- -D warnings > target/cargo-messages/clippy.jsonl
-        shell: bash
-      - name: Avatar crate without the explorer feature
-        run: cargo check --locked -p avatar --no-default-features --message-format=json-render-diagnostics > target/cargo-messages/avatar.jsonl
-        shell: bash
-      # `--workspace --all-targets` skips the bin: it needs a feature the default set lacks. This is the feature
-      # set apps/bevy-explorer/build-avatar-render.py ships.
-      - name: Avatar renderer binary with its feature
-        run: cargo clippy --locked -p decentra-bevy --no-default-features --features=avatar_render --bin avatar_render --message-format=json-render-diagnostics -- -D warnings > target/cargo-messages/avatar-render.jsonl
-        shell: bash
-      - name: Windowless satellite renderer with its shipping feature
-        run: cargo clippy --locked -p decentra-bevy --no-default-features --features=satellite_capture --bin satellite_capture --message-format=json-render-diagnostics -- -D warnings > target/cargo-messages/satellite-capture.jsonl
-        shell: bash
+      - name: Run Clippy checks
+        run: |
+          if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
+          cargo clippy --locked --workspace --all-targets --message-format=json-render-diagnostics -- -D warnings > target/cargo-messages/clippy.jsonl
+          cargo check --locked -p avatar --no-default-features --message-format=json-render-diagnostics > target/cargo-messages/avatar.jsonl
+          cargo clippy --locked -p decentra-bevy --no-default-features --features=avatar_render --bin avatar_render --message-format=json-render-diagnostics -- -D warnings > target/cargo-messages/avatar-render.jsonl
+          cargo clippy --locked -p decentra-bevy --no-default-features --features=satellite_capture --bin satellite_capture --message-format=json-render-diagnostics -- -D warnings > target/cargo-messages/satellite-capture.jsonl
+          [ -z "${RUSTC_WRAPPER:-}" ] || sccache --show-stats || true
       - name: Record the path dependencies' file times for the cache
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" record target
-      # Main saves an entry for each change of the workspace. A pull request of this repository
-      # saves one only when the restored entry was not built for its dependencies: its later
-      # pushes restore that one. A pull request from a fork saves none.
       - name: Prune the native build cache
-        if: >-
-          github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !startsWith(steps.target-cache.outputs.cache-matched-key, steps.target-cache-key.outputs.dependencies)))
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" prune target
       - name: Save the native build cache
-        if: >-
-          github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !startsWith(steps.target-cache.outputs.cache-matched-key, steps.target-cache-key.outputs.dependencies)))
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -999,48 +992,25 @@ jobs:
       run:
         working-directory: rendering/bevy-explorer/source
         shell: bash
-    timeout-minutes: 100
+    timeout-minutes: 45
     needs:
       - changes
   relay-wake:
-    # The scene relays' wake on the engine's send (crates/dcl_wasm `relay_wake`), as a scene worker waits for
-    # it: `Atomics.waitAsync` on shared wasm memory, in a dedicated worker of headless Chrome. The host tests
-    # in the Test Suite cover the send, the bump and the notify; this job covers the browser's side.
     if: needs.changes.outputs.relay-wake == 'true'
     name: Relay wake in the browser
     runs-on: ${{ vars.RUNNER_LINUX_X86_UBUNTU_24_04 || 'ubuntu-24.04' }}
+    container:
+      image: ${{ needs.changes.outputs.image-bevy }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     env:
       CARGO_INCREMENTAL: '0'
-      # no debug information: a smaller cache and a faster link; the test needs none
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Reserve disk space on the hosted Linux runner
-        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
-        working-directory: .
-        run: |-
-          avail=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
-          if [ "${avail:-0}" -lt 40 ]; then
-            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup
-          fi
-          df -h /
-      # The web build's toolchain: shared memory needs build-std (.cargo/config.toml).
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
-        with:
-          toolchain: nightly-2026-04-15
-          targets: wasm32-unknown-unknown
-          components: rust-src
-      - name: Stamp rust-src with the toolchain date so cached build-std artifacts stay fresh
-        run: |
-          d=$(rustc -vV | sed -n 's/^commit-date: //p')
-          find "$(rustc --print sysroot)/lib/rustlib/src" -type f -exec touch -t "${d//-/}0000" {} +
-      - name: Install the web build tools from the flake
-        uses: ./.github/actions/bevy-explorer-tools
-        with:
-          package: bevy-web-tools
-      - name: Install the pinned WASM binding generator and its test runner
-        run: python3 ../../../apps/bevy-explorer/install-web-tools.py --no-opt --test-runner
-      # After the tool steps: the key reads the environment they export (see the Test Suite).
+      - name: Use pre-baked WASM toolchain
+        run: echo "/opt/rust-wasm/bin" >> "$GITHUB_PATH"
       - name: Identify the wasm test build cache
         id: target-cache-key
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" key --lane relay-wake
@@ -1059,31 +1029,21 @@ jobs:
         run: |
           python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" restore target
           mkdir -p target/cargo-messages
-      # The runner image's Chrome and its matching driver; the test runner serves the page cross-origin
-      # isolated, so the memory is shared.
       - name: Test the relay wake in headless Chrome
         run: |
-          export CHROMEDRIVER="${CHROMEWEBDRIVER:?the runner image provides Chrome and its driver}/chromedriver"
+          export CHROMEDRIVER="${CHROMEWEBDRIVER}/chromedriver"
           export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner
           cargo test --locked -p dcl_wasm --lib --target wasm32-unknown-unknown \
             --no-run --message-format=json-render-diagnostics > target/cargo-messages/relay-wake.jsonl
           cargo test --locked -p dcl_wasm --lib --target wasm32-unknown-unknown
       - name: Record the path dependencies' file times for the cache
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" record target
-      # Saved as the Clippy job saves its cache.
       - name: Prune the wasm test build cache
-        if: >-
-          github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !startsWith(steps.target-cache.outputs.cache-matched-key, steps.target-cache-key.outputs.dependencies)))
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" prune target
       - name: Save the wasm test build cache
-        if: >-
-          github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !startsWith(steps.target-cache.outputs.cache-matched-key, steps.target-cache-key.outputs.dependencies)))
+        if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && steps.target-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -1096,31 +1056,31 @@ jobs:
       run:
         working-directory: rendering/bevy-explorer/source
         shell: bash
-    timeout-minutes: 60
+    timeout-minutes: 30
     needs:
       - changes
   movement-scene:
-    # The movement scene (movement-scene/) is an SDK scene outside the Cargo workspace, so no other job builds it: this
-    # one type-checks it and runs its unit tests, which run the scene's modules in Node.js.
     if: needs.changes.outputs.movement-scene == 'true'
     name: Movement scene
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ needs.changes.outputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     permissions:
       contents: read
+      packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Use Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
       - name: Install the movement scene's dependencies
-        run: corepack pnpm@12.21.0 install --frozen-lockfile --ignore-scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Type-check the movement scene
-        run: corepack pnpm@12.21.0 run typecheck
+        run: pnpm run typecheck
       - name: Test the movement scene
-        run: corepack pnpm@12.21.0 test
+        run: pnpm test
     defaults:
       run:
         working-directory: rendering/bevy-explorer/source/movement-scene
@@ -1130,14 +1090,18 @@ jobs:
       - changes
   toml:
     if: github.event.action != 'closed'
+    needs: [changes]
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
-    timeout-minutes: 100
+    container:
+      image: ${{ needs.changes.outputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install taplo from the flake
-        uses: ./.github/actions/bevy-explorer-tools
       - name: Run Taplo
         id: taplo
         run: taplo fmt --check --diff
@@ -1151,40 +1115,69 @@ jobs:
       run:
         working-directory: rendering/bevy-explorer/source
         shell: bash
+  # Runs beside build-deploy-web so the 69s shared-input generator test stays off the web critical path.
+  shared-inputs:
+    if: needs.changes.outputs.web == 'true'
+    name: Shared-input generator tests
+    needs: [changes]
+    runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ needs.changes.outputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 10
+    env:
+      pnpm_config_store_dir: /tmp/pnpm-store
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the shared UI's Git LFS assets
+        run: git lfs pull --include "library/ui/assets/**,library/ui/apps/sites/assets/**"
+      - name: Restore the pnpm store
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/pnpm-store
+          key: bevy-web-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rendering/bevy-explorer/source/react-web/pnpm-lock.yaml', 'rendering/bevy-explorer/source/react-web/bridge-scene/pnpm-lock.yaml', 'rendering/bevy-explorer/source/movement-scene/pnpm-lock.yaml') }}
+          restore-keys: bevy-web-pnpm-${{ runner.os }}-${{ runner.arch }}-
+      - name: Test the checked shared-input generator
+        working-directory: rendering/bevy-explorer/source/react-web
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run test:shared-inputs
+
   build-deploy-web:
     if: needs.changes.outputs.web == 'true'
     name: Web engine, HUD and bridge scene
     runs-on: ${{ vars.RUNNER_LINUX_X86_UBUNTU_24_04_16CORE || 'ubuntu-24.04-16core' }}
+    container:
+      image: ${{ needs.changes.outputs.image-bevy }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     env:
-      # The Segment source the engine reports to (crates/analytics); unset, the shared key. Part
-      # of the compiled engine's cache key (tooling/play-artifact.py engine-cache-key).
       BEVY_SEGMENT_WRITE_KEY: ${{ vars.BEVY_SEGMENT_WRITE_KEY }}
-      # The remote benchmark requires an optimized web build. Until the laptops can take every
-      # Explorer PR, only a PR with the performance-suite label is benchmarked (benchmark.md,
-      # "Remote PR benchmarking"), so only that PR runs wasm-opt.
       BEVY_WEB_OPT: >-
         ${{ github.event_name == 'pull_request' && !(vars.BEVY_PERF_REMOTE_ENABLED == 'true' &&
         contains(github.event.pull_request.labels.*.name, 'performance-suite')) && 'unoptimized' || 'optimized' }}
-      # A same-repo PR publishes under the pr-<n> dist-tag as a preview, which the CI status
-      # comment links; no PR job reads the publication. Fork PRs have no secrets. oddish tags a
-      # main/master branch next whatever custom-tag says, so a PR from one never publishes.
       BEVY_WEB_PUBLISH: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish-tag != '') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref != 'main' && github.head_ref != 'master') }}
+      pnpm_config_store_dir: /tmp/pnpm-store
     outputs:
       publish: ${{ env.BEVY_WEB_PUBLISH }}
     permissions:
       contents: read
+      packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Use pre-baked WASM toolchain
+        run: echo "/opt/rust-wasm/bin" >> "$GITHUB_PATH"
       - name: Fetch the shared UI's and the movement scene's Git LFS assets
-        # The HUD's checked input graph (react-web/shared-inputs.json) holds the images and videos the
-        # @dcl/one-ui entry reaches, and its generator and validator refuse an unmaterialized pointer.
-        # The movement scene's export ships its animations and sounds, and refuses a pointer too.
         working-directory: .
         run: git lfs pull --include "library/ui/assets/**,library/ui/apps/sites/assets/**,rendering/bevy-explorer/source/movement-scene/**"
       - name: Identify compiled engine inputs
         id: engine-inputs
         working-directory: .
-        # A failing script must fail the step: an empty key would make restore-keys match any engine.
         run: |
           key=$(python3 tooling/play-artifact.py engine-cache-key)
           echo "key=$key" >> "$GITHUB_OUTPUT"
@@ -1193,16 +1186,12 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/bevy-engine
-          # An unoptimized build may reuse main's optimized engine; an optimized one never reads an
-          # unoptimized engine.
-          key: bevy-engine-v1-${{ env.BEVY_WEB_OPT }}-${{ steps.engine-inputs.outputs.key }}
-          restore-keys: bevy-engine-v1-optimized-${{ steps.engine-inputs.outputs.key }}
+          key: bevy-engine-v2-${{ env.BEVY_WEB_OPT }}-${{ steps.engine-inputs.outputs.key }}
+          restore-keys: bevy-engine-v2-optimized-${{ steps.engine-inputs.outputs.key }}
       - name: Verify restored engine before skipping compiler setup
         if: steps.engine-cache.outputs.cache-matched-key != ''
         working-directory: .
         run: python3 tooling/play-artifact.py verify-engine .cache/bevy-engine ${{ env.BEVY_WEB_OPT == 'optimized' && '--production' || '' }}
-      # The avatar preview (rendering/avatar-preview) compiles from the engine's crates: its key is the
-      # engine's inputs and its own crate (tooling/play-artifact.py preview-inputs).
       - name: Identify compiled avatar preview inputs
         id: preview-inputs
         working-directory: .
@@ -1214,47 +1203,18 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/avatar-preview
-          key: avatar-preview-v1-${{ env.BEVY_WEB_OPT }}-${{ steps.preview-inputs.outputs.key }}
-          restore-keys: avatar-preview-v1-optimized-${{ steps.preview-inputs.outputs.key }}
+          key: avatar-preview-v2-${{ env.BEVY_WEB_OPT }}-${{ steps.preview-inputs.outputs.key }}
+          restore-keys: avatar-preview-v2-optimized-${{ steps.preview-inputs.outputs.key }}
       - name: Verify restored avatar preview before skipping compiler setup
         if: steps.preview-cache.outputs.cache-matched-key != ''
         working-directory: .
         run: python3 tooling/play-artifact.py verify-preview .cache/avatar-preview ${{ env.BEVY_WEB_OPT == 'optimized' && '--production' || '' }}
-      - name: Reserve disk space on the hosted Linux runner
-        if: (steps.engine-cache.outputs.cache-matched-key == '' || steps.preview-cache.outputs.cache-matched-key == '') && runner.environment == 'github-hosted'
-        working-directory: .
-        run: |-
-          avail=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
-          if [ "${avail:-0}" -lt 100 ]; then
-            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup
-          fi
-          df -h /
-      - name: Use Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-      - run: corepack enable
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
-        if: (steps.engine-cache.outputs.cache-matched-key == '' || steps.preview-cache.outputs.cache-matched-key == '')
-        with:
-          toolchain: nightly-2026-04-15
-          targets: wasm32-unknown-unknown
-          components: rust-src
-      - name: Stamp rust-src with the toolchain date so cached build-std artifacts stay fresh
-        if: (steps.engine-cache.outputs.cache-matched-key == '' || steps.preview-cache.outputs.cache-matched-key == '')
-        run: |
-          d=$(rustc -vV | sed -n 's/^commit-date: //p')
-          find "$(rustc --print sysroot)/lib/rustlib/src" -type f -exec touch -t "${d//-/}0000" {} +
-      # Main's published build compiles at 1 codegen unit and an unoptimised PR build at 16, which
-      # changes every crate's hash, so each has its own target cache. Main fills the PR one in the
-      # job web-pr-target. A PR restores main's entry for its dependencies; with none, it restores
-      # its own entry or main's newest and saves one of its own, once per set of dependencies.
       - name: Identify the wasm dependencies
         if: steps.engine-cache.outputs.cache-matched-key == '' && env.BEVY_WEB_OPT == 'unoptimized'
         id: wasm-deps
         run: echo "hash=${{ hashFiles('rendering/bevy-explorer/source/Cargo.lock', 'rendering/bevy-explorer/source/Cargo.toml',
             'rendering/bevy-explorer/source/.cargo/config.toml', 'rendering/bevy-explorer/vendor/**') }}" >> "$GITHUB_OUTPUT"
-      - name: Restore the pull request wasm target cache
+      - name: Restore main's wasm target cache for PRs
         if: steps.engine-cache.outputs.cache-matched-key == '' && env.BEVY_WEB_OPT == 'unoptimized'
         id: wasm-pr-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1264,23 +1224,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rendering/bevy-explorer/source/target/
-          # Main's entries only, in a step of their own: GitHub searches the PR's scope with every
-          # key of a step before it searches main's, so a PR entry named here would win over a
-          # newer entry of main for the same dependencies.
-          key: bevy-web-unopt-v1-main-${{ steps.wasm-deps.outputs.hash }}-${{ steps.engine-inputs.outputs.key }}
-          restore-keys: bevy-web-unopt-v1-main-${{ steps.wasm-deps.outputs.hash }}-
-      - name: Restore the pull request's own wasm target cache
-        if: steps.engine-cache.outputs.cache-matched-key == '' && env.BEVY_WEB_OPT == 'unoptimized' && steps.wasm-pr-cache.outputs.cache-matched-key == ''
-        id: wasm-own-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            rendering/bevy-explorer/source/target/
-          key: bevy-web-unopt-v1-pr-${{ steps.wasm-deps.outputs.hash }}
-          restore-keys: bevy-web-unopt-v1-main-
+          key: bevy-web-unopt-v2-main-${{ steps.wasm-deps.outputs.hash }}-${{ steps.engine-inputs.outputs.key }}
+          restore-keys: |
+            bevy-web-unopt-v2-main-${{ steps.wasm-deps.outputs.hash }}-
+            bevy-web-unopt-v2-main-
       - name: Restore wasm target cache
         if: steps.engine-cache.outputs.cache-matched-key == '' && env.BEVY_WEB_OPT != 'unoptimized'
         id: wasm-cache
@@ -1291,24 +1238,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rendering/bevy-explorer/source/target/
-          key: bevy-explorer-web-v2-${{ hashFiles('rendering/bevy-explorer/source/Cargo.lock', 'rendering/bevy-explorer/source/Cargo.toml',
+          key: bevy-explorer-web-v3-${{ hashFiles('rendering/bevy-explorer/source/Cargo.lock', 'rendering/bevy-explorer/source/Cargo.toml',
             'rendering/bevy-explorer/source/.cargo/config.toml', 'rendering/bevy-explorer/vendor/**') }}
-          # v1 entries hold manifests without a record time: main restores one once and saves it under v2.
-          restore-keys: |
-            bevy-explorer-web-v2-
-            bevy-explorer-web-
-      - name: Install the web build tools from the flake
-        if: (steps.engine-cache.outputs.cache-matched-key == '' || steps.preview-cache.outputs.cache-matched-key == '')
-        uses: ./.github/actions/bevy-explorer-tools
-        with:
-          package: bevy-web-tools
-      - name: Install the pinned WASM binding generator and optimizer
-        if: (steps.engine-cache.outputs.cache-matched-key == '' || steps.preview-cache.outputs.cache-matched-key == '')
-        run: python3 ../../../apps/bevy-explorer/install-web-tools.py ${{ env.BEVY_WEB_OPT == 'unoptimized' && '--no-opt' || '' }}
-      # The preview's own workspace and target. A PR's build differs from main's only by skipping
-      # wasm-opt, so it reuses main's target; only main saves one. v1 entries hold manifests without
-      # a record time, which keep every input they disagree on at the checkout's time: main restores
-      # one once and saves it under v2 with a timed manifest.
+          restore-keys: bevy-explorer-web-v3-
       - name: Restore the avatar preview target cache
         if: steps.preview-cache.outputs.cache-matched-key == ''
         id: preview-target-cache
@@ -1319,62 +1251,34 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rendering/avatar-preview/target/
-          key: avatar-preview-target-v2-${{ hashFiles('rendering/avatar-preview/Cargo.lock', 'rendering/avatar-preview/Cargo.toml',
+          key: avatar-preview-target-v3-${{ hashFiles('rendering/avatar-preview/Cargo.lock', 'rendering/avatar-preview/Cargo.toml',
             'rendering/avatar-preview/.cargo/config.toml', 'rendering/bevy-explorer/vendor/**') }}
-          restore-keys: |
-            avatar-preview-target-v2-
-            avatar-preview-target-v1-
-      # One restore for both targets: a manifest older than the other target's build cannot give a
-      # changed input a time older than that build. A target whose cache was not restored holds no
-      # manifest.
+          restore-keys: avatar-preview-target-v3-
       - name: Restore the path dependencies' cached file times
         if: (steps.engine-cache.outputs.cache-matched-key == '' || steps.preview-cache.outputs.cache-matched-key == '')
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" restore target ../../avatar-preview/target
-      # The pnpm store is kept between runs, keyed on the three lockfiles (the CDN package job restores it
-      # under the same key); only main saves it.
       - name: Restore the pnpm store
         id: pnpm-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/pnpm-store
+          path: /tmp/pnpm-store
           key: bevy-web-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rendering/bevy-explorer/source/react-web/pnpm-lock.yaml', 'rendering/bevy-explorer/source/react-web/bridge-scene/pnpm-lock.yaml', 'rendering/bevy-explorer/source/movement-scene/pnpm-lock.yaml') }}
-          restore-keys: |
-            bevy-web-pnpm-${{ runner.os }}-${{ runner.arch }}-
+          restore-keys: bevy-web-pnpm-${{ runner.os }}-${{ runner.arch }}-
       - name: Take the scene runtime from its job
         uses: ./.github/actions/bevy-explorer-scene-runtime
         with:
           place: --web
       - name: Build and test the local web app
-        env:
-          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
         run: python3 ../../../apps/bevy-explorer/build-web.py --engine-cache ../../../.cache/bevy-engine --preview-cache ../../../.cache/avatar-preview --scene-runtime-cache ../../../.cache/scene-runtime ${{ env.BEVY_WEB_OPT == 'unoptimized' && '--no-opt' || '' }} --shared-build
       - name: Save the pnpm store from main
         if: github.ref == 'refs/heads/main' && steps.pnpm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/pnpm-store
+          path: /tmp/pnpm-store
           key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
-      - name: Test the checked shared-input generator
-        run: cd react-web && pnpm run test:shared-inputs
       - name: Record the path dependencies' file times for the cache
-        if: steps.engine-cache.outputs.cache-matched-key == ''
+        if: github.ref == 'refs/heads/main' && steps.engine-cache.outputs.cache-matched-key == ''
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" record target
-      - name: Save the pull request wasm target cache
-        # Only when main had no entry for these dependencies, and once: GitHub keeps the entry in
-        # the PR's own scope and the hourly cleanup removes it when the PR closes. A PR from a
-        # fork saves none: the repository cache is shared and has a size limit.
-        if: >-
-          steps.engine-cache.outputs.cache-matched-key == '' && env.BEVY_WEB_OPT == 'unoptimized' &&
-          steps.wasm-pr-cache.outputs.cache-matched-key == '' && steps.wasm-own-cache.outputs.cache-hit != 'true' &&
-          github.event.pull_request.head.repo.full_name == github.repository
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            rendering/bevy-explorer/source/target/
-          key: ${{ steps.wasm-own-cache.outputs.cache-primary-key }}
       - name: Save wasm target cache
         if: github.ref == 'refs/heads/main' && steps.engine-cache.outputs.cache-matched-key == '' && steps.wasm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1389,14 +1293,10 @@ jobs:
         if: steps.engine-cache.outputs.cache-matched-key == ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Small finished outputs may be saved on PRs; GitHub isolates their ref.
-          # Multi-GB Cargo/Nix caches retain their main-only save policy; the one exception is the
-          # PR wasm target above, saved once by a PR of this repository when main has no entry for
-          # the PR's dependencies.
           path: .cache/bevy-engine
           key: ${{ steps.engine-cache.outputs.cache-primary-key }}
       - name: Record the avatar preview's path dependencies' file times for the cache
-        if: steps.preview-cache.outputs.cache-matched-key == ''
+        if: github.ref == 'refs/heads/main' && steps.preview-cache.outputs.cache-matched-key == ''
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" record ../../avatar-preview/target
       - name: Save the avatar preview target cache
         if: github.ref == 'refs/heads/main' && steps.preview-cache.outputs.cache-matched-key == '' && steps.preview-target-cache.outputs.cache-hit != 'true'
@@ -1412,7 +1312,6 @@ jobs:
         if: steps.preview-cache.outputs.cache-matched-key == ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Small finished outputs, as the compiled engine above.
           path: .cache/avatar-preview
           key: ${{ steps.preview-cache.outputs.cache-primary-key }}
       - name: Upload the complete web app
@@ -1422,10 +1321,8 @@ jobs:
           name: bevy-explorer-web-${{ github.sha }}
           path: apps/bevy-explorer/dist/web/
           if-no-files-found: error
-          # Sites reuses matching tested main builds without recompiling the engine.
           retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 7 }}
       - name: Publish the build manifest for a Bevy benchmark
-        # The label condition is the one BEVY_WEB_OPT has: the manifest says this build is optimized.
         if: >-
           github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
           vars.BEVY_PERF_REMOTE_ENABLED == 'true' && needs.changes.outputs.benchmark == 'true' &&
@@ -1440,40 +1337,36 @@ jobs:
       run:
         working-directory: rendering/bevy-explorer/source
         shell: bash
-    timeout-minutes: 100
+    timeout-minutes: 60
     needs:
       - changes
       - scene-runtime
   package-web:
     name: Web package for the CDN
-    # Off the web producer's path: the images job, Sites' imports and the benchmark wait for the
-    # tested web app, not for its package. No publish token here: the build runs dependency code.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-24.04' }}
+    container:
+      image: ${{ needs.changes.outputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     permissions:
       contents: read
+      packages: read
+    env:
+      pnpm_config_store_dir: /tmp/pnpm-store
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Fetch the shared UI's Git LFS assets
-        # The HUD's checked input graph (react-web/shared-inputs.json) holds the images and videos the
-        # @dcl/one-ui entry reaches, and its generator and validator refuse an unmaterialized pointer.
         working-directory: .
         run: git lfs pull --include "library/ui/assets/**,library/ui/apps/sites/assets/**"
-      - name: Use Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-      - run: corepack enable
       - name: Download the tested web app
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bevy-explorer-web-${{ github.sha }}
           path: ${{ runner.temp }}/web-app
       - name: Place the compiled engine, its bindings and the movement scene
-        # What build-web.py generated: the four engine packages into deploy/web/engine, the
-        # TypeScript bindings the HUD imports, which play-artifact.py packed as bindings/, and the
-        # movement scene's export, whose content url is relative and so holds on the CDN as well.
         run: |
           bindings="$GITHUB_WORKSPACE/library/explorer-core/engine/generated"
           rm -rf deploy/web/engine/pkg deploy/web/engine/pkg-scene deploy/web/engine/pkg-guest deploy/web/engine/pkg-rewrite deploy/web/movement-scene "$bindings"
@@ -1484,25 +1377,14 @@ jobs:
         id: pnpm-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/pnpm-store
+          path: /tmp/pnpm-store
           key: bevy-web-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rendering/bevy-explorer/source/react-web/pnpm-lock.yaml', 'rendering/bevy-explorer/source/react-web/bridge-scene/pnpm-lock.yaml', 'rendering/bevy-explorer/source/movement-scene/pnpm-lock.yaml') }}
-          restore-keys: |
-            bevy-web-pnpm-${{ runner.os }}-${{ runner.arch }}-
+          restore-keys: bevy-web-pnpm-${{ runner.os }}-${{ runner.arch }}-
       - name: Install the HUD and bridge scene dependencies
-        env:
-          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
         run: |
-          corepack pnpm@12.21.0 --dir react-web install --frozen-lockfile --ignore-scripts
-          corepack pnpm@12.21.0 --dir react-web/bridge-scene install --frozen-lockfile --ignore-scripts
-          corepack pnpm@12.21.0 --dir react-web/bridge-scene --filter @dcl/hashing build
-      - name: Save the pnpm store from main
-        if: github.ref == 'refs/heads/main' && steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/pnpm-store
-          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
-      # Upstream's publish steps: the version is stamped into the working tree's deploy/web and
-      # the page is rebuilt for its versioned CDN base. Nothing is committed.
+          pnpm --dir react-web install --frozen-lockfile --ignore-scripts
+          pnpm --dir react-web/bridge-scene install --frozen-lockfile --ignore-scripts
+          pnpm --dir react-web/bridge-scene --filter @dcl/hashing build
       - name: Set package.json version
         uses: decentraland/oddish-action@9c6485d7f0cef927f7485cf01726b98c5ff773f5 # v1.1.0
         with:
@@ -1510,34 +1392,27 @@ jobs:
           cwd: ./rendering/bevy-explorer/source/deploy/web
           deterministic-snapshot: true
           only-update-versions: true
-        # This step only stamps; without a token or OIDC, oddish warns on every run.
         env:
           NODE_AUTH_TOKEN: unused
       - name: Stamp the dependency-free web package
         run: node scripts/prebuild.js
         working-directory: rendering/bevy-explorer/source/deploy/web
-      # PUBLIC_URL = the versioned CDN base prebuild.js just wrote into package.json homepage.
-      # build-web.py already built the page with relative URLs; vite does not empty deploy/web.
-      - name: Build react-web HUD
+      - name: Build react-web HUD and export bridge scene for CDN
         run: |
           rm -rf ./deploy/web/assets ./deploy/web/index.html ./deploy/web/app.html
           PUBLIC_URL=$(node -p "require('./deploy/web/package.json').homepage || ''")
           export PUBLIC_URL
-          echo "PUBLIC_URL=$PUBLIC_URL"
-          cd react-web && pnpm run build
+          export SCENE_BASE_URL="${PUBLIC_URL}/bridge-scene/static/"
+          (cd react-web && pnpm run build) &
+          hud_pid=$!
+          (cd react-web/bridge-scene && pnpm run export-web) &
+          bridge_pid=$!
+          wait "$hud_pid"
+          wait "$bridge_pid"
       - name: Test scene Fetch in Chromium
         env:
-          DEBUG: pw:browser  # Chrome's own output, timestamped
-        run: cd react-web && CHROME_BIN="$(command -v google-chrome)" dbus-run-session -- pnpm run test:scene-fetch
-      - name: Export the compiled bridge scene for the CDN
-        # The web job linted and tested the scene; its compiled bin/ is not part of the artifact, so
-        # the export (scripts/scene-export.mjs) builds it again.
-        run: |
-          SCENE_BASE_URL="$(node -p "require('../../deploy/web/package.json').homepage || ''")/bridge-scene/static/"
-          export SCENE_BASE_URL
-          echo "SCENE_BASE_URL=$SCENE_BASE_URL"
-          corepack pnpm@12.21.0 run export-web
-        working-directory: rendering/bevy-explorer/source/react-web/bridge-scene
+          DEBUG: pw:browser
+        run: cd react-web && dbus-run-session -- pnpm run test:scene-fetch
       - name: Upload the stamped package for publication
         if: needs.build-deploy-web.outputs.publish == 'true'
         continue-on-error: ${{ github.event_name == 'pull_request' }}
@@ -1551,10 +1426,9 @@ jobs:
       run:
         working-directory: rendering/bevy-explorer/source
         shell: bash
-    # Measured: these steps took 39 seconds in the CI run 42651000698, before its Publish step.
-    # The limit ends a run that hangs.
     timeout-minutes: 10
     needs:
+      - changes
       - build-deploy-web
   publish-web:
     if: needs.build-deploy-web.outputs.publish == 'true'
@@ -1687,6 +1561,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      packages: read
     uses: ./.github/workflows/bevy-explorer-headless-build.yml
     with:
       build-matrix: >-
@@ -1720,29 +1595,29 @@ jobs:
     permissions:
       contents: read
       actions: read
+      packages: read
     uses: ./.github/workflows/apis-sites-images.yml
   web-pr-target:
-    # Compiles the web engine as a pull request does (16 codegen units, no wasm-opt) and saves the
-    # target, so a PR's web build compiles only what the PR changes. No job waits for this one; the
-    # next run on main starts when this run ends, so the job has a short time limit. It runs on
-    # the runner of the web job and with its environment, because Cargo reuses a target only for
-    # the same paths, toolchain and variables. Only a first attempt runs: the hourly cleanup keeps
-    # the newest entry, and a later attempt of an older run would save a newer one. It runs with
-    # remote benchmarks on or off: a PR without the performance-suite label builds this way in both.
     if: >-
       needs.changes.outputs.web == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       github.run_attempt == '1'
     name: Web target cache for pull requests
     runs-on: ${{ vars.RUNNER_LINUX_X86_UBUNTU_24_04_16CORE || 'ubuntu-24.04-16core' }}
+    container:
+      image: ${{ needs.changes.outputs.image-bevy }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     env:
       BEVY_SEGMENT_WRITE_KEY: ${{ vars.BEVY_SEGMENT_WRITE_KEY }}
     permissions:
       contents: read
+      packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Use pre-baked WASM toolchain
+        run: echo "/opt/rust-wasm/bin" >> "$GITHUB_PATH"
       - name: Fetch the shared UI's Git LFS assets
-        # The HUD's checked input graph (react-web/shared-inputs.json) holds the images and videos the
-        # @dcl/one-ui entry reaches, and its generator and validator refuse an unmaterialized pointer.
         working-directory: .
         run: git lfs pull --include "library/ui/assets/**,library/ui/apps/sites/assets/**"
       - name: Identify compiled engine inputs
@@ -1764,30 +1639,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rendering/bevy-explorer/source/target/
-          # One entry for each set of engine inputs: a push that changes none of them finds its
-          # entry here, downloads nothing and saves nothing.
           lookup-only: true
-          key: bevy-web-unopt-v1-main-${{ steps.wasm-deps.outputs.hash }}-${{ steps.engine-inputs.outputs.key }}
-      - name: Reserve disk space on the hosted Linux runner
-        if: steps.wasm-pr-probe.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
-        working-directory: .
-        run: |-
-          avail=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
-          if [ "${avail:-0}" -lt 100 ]; then
-            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup
-          fi
-          df -h /
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
-        if: steps.wasm-pr-probe.outputs.cache-hit != 'true'
-        with:
-          toolchain: nightly-2026-04-15
-          targets: wasm32-unknown-unknown
-          components: rust-src
-      - name: Stamp rust-src with the toolchain date so cached build-std artifacts stay fresh
-        if: steps.wasm-pr-probe.outputs.cache-hit != 'true'
-        run: |
-          d=$(rustc -vV | sed -n 's/^commit-date: //p')
-          find "$(rustc --print sysroot)/lib/rustlib/src" -type f -exec touch -t "${d//-/}0000" {} +
+          key: bevy-web-unopt-v2-main-${{ steps.wasm-deps.outputs.hash }}-${{ steps.engine-inputs.outputs.key }}
       - name: Restore the pull request wasm target cache
         if: steps.wasm-pr-probe.outputs.cache-hit != 'true'
         id: wasm-pr-cache
@@ -1798,19 +1651,11 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rendering/bevy-explorer/source/target/
-          key: bevy-web-unopt-v1-main-${{ steps.wasm-deps.outputs.hash }}-${{ steps.engine-inputs.outputs.key }}
-          # Entries of the same dependencies only. An entry of other dependencies would bring their
-          # artifacts with it, and each save would add to them: with no such entry the job
-          # compiles from nothing and the entry holds one set of dependencies.
-          restore-keys: bevy-web-unopt-v1-main-${{ steps.wasm-deps.outputs.hash }}-
+          key: bevy-web-unopt-v2-main-${{ steps.wasm-deps.outputs.hash }}-${{ steps.engine-inputs.outputs.key }}
+          restore-keys: bevy-web-unopt-v2-main-${{ steps.wasm-deps.outputs.hash }}-
       - name: Restore the path dependencies' cached file times
         if: steps.wasm-pr-probe.outputs.cache-hit != 'true'
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" restore target
-      - name: Install the web build tools from the flake
-        if: steps.wasm-pr-probe.outputs.cache-hit != 'true'
-        uses: ./.github/actions/bevy-explorer-tools
-        with:
-          package: bevy-web-tools
       - name: Compile the web engine as a pull request does
         if: steps.wasm-pr-probe.outputs.cache-hit != 'true'
         run: python3 ../../../apps/bevy-explorer/build-web.py --no-opt --target-only
@@ -1858,7 +1703,7 @@ jobs:
   # draft and an unmerged close must not leave a pass or a skip behind.
   gate:
     name: Explorer CI gate
-    needs: [source, changes, fmt, toml, clippy, scene-runtime, test, relay-wake, movement-scene, headless-smoke, build-deploy-web, package-web, images-compile, images]
+    needs: [source, changes, fmt, toml, clippy, scene-runtime, test, js-tests, test-cross, relay-wake, movement-scene, headless-smoke, shared-inputs, build-deploy-web, package-web, images-compile, images]
     if: ${{ always() && !(github.event.action == 'closed' && github.event.pull_request.merged) }}
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
     timeout-minutes: 5
@@ -1886,3 +1731,4 @@ jobs:
 permissions:
   contents: read
   pull-requests: read
+  packages: read

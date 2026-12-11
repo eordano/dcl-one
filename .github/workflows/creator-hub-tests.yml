@@ -1,8 +1,14 @@
 name: Tests
-on: [ workflow_call ]
+on:
+  workflow_call:
+    inputs:
+      image-web:
+        type: string
+        required: true
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: creator-hub-tests-${{ github.ref }}
@@ -15,29 +21,57 @@ defaults:
 
 jobs:
   unit:
+    name: unit (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - asset-packs
+          - creator-hub-main
+          - creator-hub-renderer
+          - inspector-1
+          - inspector-2
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ inputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/creator-hub-setup
         id: setup
         with:
-          cache-protoc: 'true'
-
+          in-container: 'true'
       - name: install
         if: steps.setup.outputs.node-modules-cache-hit != 'true'
         run: make install
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-
-      # Reuse the shared build instead of regenerating protoc / rebuilding asset-packs.
       - uses: ./.github/actions/creator-hub-download-build
-
-      # The invisible smart items' collider models are Git LFS, which the checkout leaves as
-      # pointer files. Their test reads the models, so fetch those few small files.
       - name: fetch the collider models
+        if: matrix.suite == 'asset-packs'
         run: git lfs pull --include 'apps/creator-hub/packages/asset-packs/packs/smart_items/assets/invisible_*/*_collider.glb'
-
-      - name: test
-        run: make test
+      - name: run unit suite
         env:
           REQUIRE_COLLIDER_MODELS: '1'
+        run: |
+          case "${{ matrix.suite }}" in
+            asset-packs)
+              pnpm --dir packages/asset-packs run test
+              ;;
+            creator-hub-main)
+              pnpm --dir packages/creator-hub run test:main
+              pnpm --dir packages/creator-hub run test:preload
+              pnpm --dir packages/creator-hub run test:shared
+              ;;
+            creator-hub-renderer)
+              pnpm --dir packages/creator-hub run test:renderer
+              ;;
+            inspector-1)
+              pnpm --dir packages/inspector run test -- --shard=1/2
+              ;;
+            inspector-2)
+              pnpm --dir packages/inspector run test -- --shard=2/2
+              ;;
+          esac

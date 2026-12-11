@@ -7,34 +7,19 @@ permissions:
   contents: read
 jobs:
   arches:
-    # PRs build amd64 only unless an input that can differ by architecture changes.
+    # PRs always build amd64 only; main builds both amd64 and arm64.
     if: github.event_name != 'workflow_run'
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request'
-        with:
-          fetch-depth: 2
-          sparse-checkout: .github
-          persist-credentials: false
       - id: select
         run: |
-          both='[{"arch":"amd64","runner":"ubuntu-26.04"},{"arch":"arm64","runner":"ubuntu-26.04-arm"}]'
-          matrix=$both
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] && git diff --quiet HEAD^1 HEAD -- \
-              'flake.*' 'rust-toolchain*' .cargo infra/packages infra/containers/images.nix \
-              'services/catalyst/rust-toolchain*' 'services/catalyst/Cargo.*' 'services/catalyst/**/Cargo.toml' \
-              services/catalyst/cast-bot/Cargo.lock rendering/bevy-explorer/patches/client-sdk-rust \
-              tooling/patched-sources.py \
-              'library/**/Cargo.toml' apps/dcl-scene-cli/Cargo.toml \
-              apps/sites/package.json apps/sites/pnpm-lock.yaml apps/sites/pnpm-workspace.yaml \
-              apps/bevy-explorer/src/play/package.json apps/bevy-explorer/src/play/pnpm-lock.yaml \
-              'tooling/image-*' .github/workflows/apis-sites-images.yml \
-              .github/workflows/apis-sites-compile.yml; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             matrix='[{"arch":"amd64","runner":"ubuntu-26.04"}]'
+          else
+            matrix='[{"arch":"amd64","runner":"ubuntu-26.04"},{"arch":"arm64","runner":"ubuntu-26.04-arm"}]'
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "Image architectures: $matrix"

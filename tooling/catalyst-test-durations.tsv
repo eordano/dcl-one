@@ -10,7 +10,7 @@
 ../../library/dcl-metrics/tests/listen.rs	test	0
 ../../library/dcl-metrics/tests/listener.rs	test	0
 ../../library/dcl-metrics/tests/process_scrape.rs	test	0
-builder/src/lib.rs	lib	184
+builder/src/lib.rs	lib	184	3
 camera-reel/src/lib.rs	lib	14
 chain-index/src/lib.rs	lib	9
 comms-e2e/src/lib.rs	lib	0
@@ -34,9 +34,9 @@ comms-e2e/tests/realm_description.rs	test	1
 comms-e2e/tests/scenario_waits.rs	test	0
 comms-e2e/tests/visit_profile_validation.rs	test	0
 comms-e2e/tests/visit_profiles.rs	test	2
-comms/src/lib.rs	lib	140
+comms/src/lib.rs	lib	140	2
 config/src/lib.rs	lib	9
-content/src/lib.rs	lib	120
+content/src/lib.rs	lib	120	2
 content/tests/retry_discards_overtaken.rs	test	9
 content/tests/retry_keeps_the_record_until_written.rs	test	6
 content/tests/retry_undecided_and_refused.rs	test	3
@@ -51,14 +51,14 @@ db/tests/imposter_bakes_upgrade.rs	test	3
 db/tests/island_receipt_upgrade.rs	test	30
 db/tests/nft_watch_missing.rs	test	35
 db/tests/rate_limit_buckets_unlogged.rs	test	3
-db/tests/sales_admission_state.rs	test	84
+db/tests/sales_admission_state.rs	test	84	2
 db/tests/shop_worker_progress_upgrade.rs	test	2
 db/tests/social_voice_release.rs	test	10
-db/tests/social_voice_upgrade.rs	test	82
+db/tests/social_voice_upgrade.rs	test	82	2
 db/tests/stripe_dispute_identity_upgrade.rs	test	5
 db/tests/trade_fold_queue_upgrade.rs	test	14
 db/tests/trades_count_upgrade.rs	test	7
-explore/src/lib.rs	lib	200
+explore/src/lib.rs	lib	200	3
 explore/tests/estate_authoring.rs	test	2
 fed/src/lib.rs	lib	0
 jobs/src/lib.rs	lib	10
@@ -76,15 +76,15 @@ scene-supervisor/src/lib.rs	lib	1
 scene-supervisor/src/main.rs	bin	0
 scene-supervisor/tests/pod.rs	test	13
 shared/src/lib.rs	lib	5
-shop/src/lib.rs	lib	676	2
-social/src/lib.rs	lib	182
+shop/src/lib.rs	lib	676	8
+social/src/lib.rs	lib	182	3
 src/lib.rs	lib	54
 src/main.rs	bin	5
 storage/src/lib.rs	lib	10
 testing/src/lib.rs	lib	0
-tests/node_1.rs	test	99
+tests/node_1.rs	test	99	2
 tests/node_2.rs	test	51
-tests/node_3.rs	test	98
+tests/node_3.rs	test	98	2
 tests/shop/main.rs	test	0
 tests/sockets_1.rs	test	100
 tests/sockets_2.rs	test	43

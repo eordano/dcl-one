@@ -1,8 +1,14 @@
 name: Typechecking
-on: [ workflow_call ]
+on:
+  workflow_call:
+    inputs:
+      image-web:
+        type: string
+        required: true
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: creator-hub-typechecking-${{ github.ref }}
@@ -16,20 +22,22 @@ defaults:
 jobs:
   typescript:
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ inputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/creator-hub-setup
         id: setup
         with:
-          cache-protoc: 'true'
-
+          in-container: 'true'
       - name: install
         if: steps.setup.outputs.node-modules-cache-hit != 'true'
         run: make install
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-
-      # Reuse the shared build instead of regenerating protoc / rebuilding asset-packs.
       - uses: ./.github/actions/creator-hub-download-build
-
-      - run: make typecheck
+      - name: typecheck all workspace packages in parallel
+        run: pnpm -r --workspace-concurrency=4 run typecheck

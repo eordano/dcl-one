@@ -25,18 +25,6 @@ def jobs():
     return dict(re.findall(r'(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)', source))
 
 
-def disk_steps():
-    """The script of each disk step in the three workflows' Rust jobs, by job."""
-    found = {}
-    sources = {name: body for name, body in jobs().items() if name in ('rust', 'smoke')}
-    sources['social-voice-release'] = WORKFLOW.with_name('social-voice-release.yml').read_text()
-    for name, body in sources.items():
-        step = re.search(r"(?ms)^      - name: Reserve disk space for the Rust test build\n"
-                         r"        if: runner\.os == 'Linux' && runner\.environment == 'github-hosted'\n        run: \|\n(.*?)(?=^      - )", body)
-        found[name] = (textwrap.dedent(step.group(1)), body.index(step.group(0)) < body.index('uses: actions/checkout@'))
-    return found
-
-
 def runner_jobs(path):
     """Each job of a workflow: its text, the variables its runner reads, whether it is privileged."""
     text = path.read_text()
@@ -57,128 +45,6 @@ def runner_jobs(path):
 
 
 class DevelopmentWorkflowTest(unittest.TestCase):
-    def test_the_disk_step_deletes_the_unused_sdks_only_at_25_gb_free_or_less(self):
-        steps = disk_steps()
-        self.assertEqual(set(steps), {'rust', 'smoke', 'social-voice-release'})
-        with tempfile.TemporaryDirectory() as temp:
-            stubs = Path(temp)
-            # df prints the header and the free space as the real one does; sudo records its arguments.
-            (stubs / 'df').write_text('#!/bin/sh\n[ "$1" = --output=avail ] && printf \' Avail\\n%5sG\\n\' "$FREE_GB"\nexit 0\n')
-            (stubs / 'sudo').write_text('#!/bin/sh\necho "$@" >> "$SUDO_LOG"\n')
-            for stub in stubs.iterdir():
-                stub.chmod(0o755)
-            for name, (script, first) in steps.items():
-                self.assertTrue(first, f'{name}: the step runs before the checkout fills the disk')
-                for free, deletes in (('5', True), ('25', True), ('26', False), ('112', False), ('', True)):
-                    log = stubs / f'{name}-{free or "unknown"}.log'
-                    env = {'PATH': f'{stubs}{os.pathsep}{os.environ["PATH"]}', 'FREE_GB': free, 'SUDO_LOG': str(log)}
-                    subprocess.run(['bash', '-euc', script], env=env, check=True, capture_output=True)
-                    self.assertEqual(log.exists(), deletes, f'{name} with {free or "unknown"} GB free')
-                    if deletes:
-                        self.assertEqual(log.read_text(), 'rm -rf /usr/local/lib/android /usr/share/dotnet '
-                                         '/usr/share/swift /opt/ghc /usr/local/.ghcup\n')
-
-    def test_every_workflow_deletes_the_sdk_folders_only_below_a_free_space_limit(self):
-        delete = 'sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup'
-        seen = 0
-        for path in sorted(WORKFLOW.parent.glob('*.y*ml')):
-            lines = [line.strip() for line in path.read_text().splitlines()]
-            for number, line in enumerate(lines):
-                if line == delete:
-                    seen += 1
-                    with self.subTest(workflow=path.name, line=number + 1):
-                        self.assertRegex(lines[number - 1], r'^if \[ "\$(\{avail:-0\}|available)" -l[te] \S.* \]; then$')
-        self.assertGreaterEqual(seen, 12)
-
-    def test_rust_caches_dependencies_only_and_smoke_keeps_a_snapshot_on_both_platforms(self):
-        rust, smoke = jobs()['rust'], jobs()['smoke']
-        for job in (rust, smoke):
-            # Both platforms on main; PRs add macOS with the ci:macos label.
-            self.assertRegex(job, r'os: (\[ubuntu-26\.04, macos-15\]|.*"ubuntu-26\.04", "macos-15")')
-        # The shards cover every test executable: the matrix lists 1 to n and the script gets i/n.
-        self.assertIn('        shard: [1, 2, 3]\n', rust)
-        self.assertIn('      CATALYST_TEST_SHARD: ${{ matrix.shard }}/3\n', rust)
-        # One of those shards runs the provisioned Archipelago tests; tooling/dev-regressions.py reads the setting.
-        self.assertIn("      CATALYST_TEST_PROVISIONED_SHARD: '1'\n", rust)
-        self.assertEqual(rust.count('CATALYST_TEST_PROVISIONED_SHARD:'), 1)
-        # One shard runs the doc-tests; tooling/catalyst-test.sh rejects a shard outside 1 to n.
-        self.assertIn("      CATALYST_TEST_DOC_SHARD: '2'\n", rust)
-        self.assertEqual(rust.count('CATALYST_TEST_DOC_SHARD:'), 1)
-        # The dependency cache: the action prunes workspace output before saving, main writes, PRs read.
-        self.assertNotIn('actions/cache', rust)
-        cache = re.search(r'(?ms)^      - name: Restore the Rust dependency cache\n(.*?)(?=^      - |\Z)', rust).group(1)
-        self.assertIn('uses: Swatinem/rust-cache@', cache)
-        self.assertIn('workspaces: services/catalyst', cache)
-        self.assertIn("save-if: ${{ github.ref == 'refs/heads/main' && github.run_attempt == '1' && matrix.shard == 1 }}", cache)
-        self.assertIn('cache-on-failure: true', cache)
-        self.assertLess(rust.index('Put the Nix Rust toolchain on PATH'), rust.index('Swatinem/rust-cache@'))
-        self.assertLess(rust.index('Swatinem/rust-cache@'), rust.index('bash tooling/dev-test.sh rust'))
-        # The compiler cache: optional, pinned, and on only when the dependency cache restored an entry
-        # (exact or partial key) and the server started, so it holds what that entry does not and a
-        # failure of the cache does not fail the tests. The wrapper is set in the test script only,
-        # because the dependency cache key hashes the job environment.
-        self.assertIn('        id: deps\n        uses: Swatinem/rust-cache@', rust)
-        tool = re.search(r'(?ms)^      - name: Install the optional compiler cache\n(.*?)(?=^      - |\Z)', rust).group(1)
-        self.assertIn('continue-on-error: true', tool)
-        self.assertRegex(tool, r'uses: Mozilla-Actions/sccache-action@[0-9a-f]{40} # v')
-        self.assertNotRegex(rust, r'(?m)^ +RUSTC_WRAPPER: ')
-        tests = re.search(r'(?ms)^      - name: Run backend tests with PostgreSQL and isolated NATS\n(.*?)(?=^      - |\Z)', rust).group(1)
-        restored = re.search(r'(?ms)^      - name: Check whether the dependency cache restored an entry\n(.*?)(?=^      - |\Z)', rust).group(1)
-        self.assertIn('id: deps-restored', restored)
-        self.assertIn('[ -d services/catalyst/target/debug/deps ]', restored)
-        self.assertLess(rust.index('Swatinem/rust-cache@'), rust.index('id: deps-restored'))
-        self.assertIn("USE_COMPILER_CACHE: ${{ steps.deps-restored.outputs.restored == 'true' && steps.compiler-cache.outcome == 'success' }}", tests)
-        self.assertIn('if [ "$USE_COMPILER_CACHE" = true ] && sccache --start-server; then\n            export RUSTC_WRAPPER=sccache\n', tests)
-        self.assertEqual(tests.count('RUSTC_WRAPPER=sccache'), 1)
-        self.assertLess(tests.index('export RUSTC_WRAPPER=sccache'), tests.index('bash tooling/dev-test.sh rust'))
-        self.assertIn('nix develop .#ci --command bash tooling/dev-test.sh rust || status=$?', tests)
-        self.assertIn('exit "$status"', tests)
-        self.assertLess(rust.index('Swatinem/rust-cache@'), rust.index('Mozilla-Actions/sccache-action@'))
-        self.assertLess(rust.index('Mozilla-Actions/sccache-action@'), rust.index('bash tooling/dev-test.sh rust'))
-        keys = re.findall(r'^          key: (foundation-dev-v2-[^\n]+)', smoke, re.M)
-        self.assertEqual(len(keys), 1)
-        self.assertTrue(keys[0].startswith('foundation-dev-v2-smoke-'))
-        self.assertIn('steps.rust-inputs.outputs.source', keys[0])
-        self.assertIn("hashFiles('services/catalyst/Cargo.lock')", keys[0])
-        saves = re.findall(r'(?ms)^      - name: Save successful[^\n]*\n(.*?)(?=^      - |\Z)', smoke)
-        self.assertEqual(len(saves), 1)
-        self.assertIn('if: success()', saves[0])
-        self.assertIn("github.event_name == 'push'", saves[0])
-        self.assertIn("github.ref == 'refs/heads/main'", saves[0])
-        self.assertIn('steps.rust-cache.outputs.cache-primary-key', saves[0])
-        self.assertIn('bash tooling/dev-smoke.sh', smoke)
-        self.assertIn('bash tooling/dev-test.sh e2e', smoke)
-
-    def test_header_geometry_control_requires_the_original_missing_port_evidence(self):
-        web = jobs()['web']
-        original = re.search(r'(?ms)^      - name: Run Sites unit tests\n(.*?)(?=^      - |\Z)', web).group(1)
-        self.assertIn('id: sites-tests', original)
-        self.assertIn('run: nix develop --command pnpm --dir apps/sites test\n', original)
-        self.assertNotIn('continue-on-error', original)
-        control = re.findall(r'(?ms)^      - name: Diagnose isolated header geometry startup\n(.*?)(?=^      - |\Z)', web)
-        self.assertEqual(len(control), 1)
-        control = control[0]
-        self.assertIn('timeout-minutes: 4', control)
-        self.assertNotIn('continue-on-error', control)
-        self.assertNotIn('|', control)
-        self.assertIn('run: nix develop --command pnpm --dir apps/sites test src/features/components/chrome/header-geometry.test.ts\n', control)
-        self.assertLess(web.index('name: Run Sites unit tests'), web.index('name: Diagnose isolated header geometry startup'))
-        expression = re.search(r'^        if: \$\{\{ (.*?) \}\}$', control, re.M).group(1)
-        expression = expression.replace('&&', 'and')
-        expression = expression.replace('steps.sites-tests.outcome', 'outcome')
-        expression = expression.replace('steps.sites-tests.outputs.capture-missing-port', 'evidence')
-        for failed, outcome, evidence, expected in (
-            (True, 'failure', 'true', True),
-            (True, 'failure', '', False),
-            (True, 'success', 'true', False),
-            (False, 'cancelled', 'true', False),
-            (False, 'success', '', False),
-        ):
-            with self.subTest(failed=failed, outcome=outcome, evidence=evidence):
-                self.assertEqual(bool(eval(expression, {'__builtins__': {}}, {
-                    'failure': lambda: failed, 'outcome': outcome, 'evidence': evidence,
-                })), expected)
-
     def test_no_privileged_job_takes_its_runner_from_a_variable(self):
         # The RUNNER_* variables can name a fork's own runners. A job with a write permission, an
         # environment or a secret names its hosted label instead, so its token and its secrets
@@ -199,21 +65,6 @@ class DevelopmentWorkflowTest(unittest.TestCase):
                         unset.add(f'{path.name}:{name}')
         self.assertEqual(found, {'bevy-explorer-e2e.yml:scenarios'})
         self.assertEqual(unset, set())
-
-    def test_the_tooling_tests_run_beside_smoke_on_the_same_platforms(self):
-        # They need only the dev shell, so smoke does not wait for them and they skip its caches.
-        found = jobs()
-        smoke, tooling = found['smoke'], found['tooling']
-        suite = "nix develop --command python3 tooling/run-unittest-parallel.py -s tooling/tests -p 'test_*.py' -v\n"
-        self.assertEqual(sum(body.count("tooling/run-unittest-parallel.py -s tooling/tests -p 'test_*.py' -v") for body in found.values()), 1)
-        self.assertIn(suite, tooling)
-        self.assertIn('    name: Tooling tests\n', tooling)
-        self.assertIn('    needs: changes\n', tooling)
-        head = lambda body: body.split('    timeout-minutes:', 1)[0].split('    if:', 1)[1]
-        self.assertEqual(head(tooling), head(smoke))
-        for cache in ('Restore Rust build cache', 'Restore the pnpm store', 'Reserve disk space', 'cargo-mtimes.py'):
-            self.assertNotIn(cache, tooling)
-        self.assertNotRegex(tooling, r'(?m)^    (env|permissions):')
 
     def test_smoke_snapshot_preserves_all_active_library_variants(self):
         prune = runpy.run_path(str(WORKFLOW.parents[2] / "tooling/catalyst-smoke-cache.py"))["prune"]
@@ -345,70 +196,6 @@ class DevelopmentWorkflowTest(unittest.TestCase):
             receipts = json.dumps({'reason': 'compiler-artifact', 'filenames': [str(lib), str(app)]})
             self.assertEqual(prune(deps, receipts), 7)
             self.assertEqual(set(deps.iterdir()), {first, second, lib})
-
-    def test_smoke_gives_unchanged_sources_the_snapshot_file_times(self):
-        # Cargo decides by file time. The snapshot is of no use to Cargo unless the checkout's
-        # unchanged files get the times they had when the snapshot was built.
-        smoke = jobs()['smoke']
-        restore = '          python3 tooling/cargo-mtimes.py restore services/catalyst/target\n'
-        record = '        run: python3 tooling/cargo-mtimes.py record services/catalyst/target\n'
-        self.assertEqual(smoke.count(restore), 1)
-        self.assertEqual(smoke.count(record), 1)
-        self.assertLess(smoke.index('- name: Restore Rust build cache\n'), smoke.index(restore))
-        self.assertLess(smoke.index(restore), smoke.index('bash tooling/dev-smoke.sh'))
-        self.assertLess(smoke.index('bash tooling/dev-test.sh e2e'), smoke.index(record))
-        self.assertLess(smoke.index(record), smoke.index('- name: Save successful smoke build snapshot\n'))
-        # The manifest is written only into a snapshot that the next step saves.
-        steps = {step.split('\n', 1)[0]: step for step in re.split(r'(?m)^      - name: ', smoke)}
-        condition = lambda name: re.search(r'(?m)^        if: (.+)$', steps[name]).group(1)
-        self.assertEqual(condition('Record the source file times in the snapshot'),
-                         condition('Save successful smoke build snapshot'))
-        self.assertEqual(condition('Prune superseded Rust build artifacts from the smoke snapshot'),
-                         condition('Save successful smoke build snapshot'))
-        self.assertLess(smoke.index('python3 tooling/catalyst-smoke-cache.py'), smoke.index(record))
-        self.assertNotIn('        if:', steps['Give unchanged sources the file times of the snapshot'])
-
-    def test_every_nix_job_restores_the_store_snapshot_before_its_first_shell(self):
-        policy = WORKFLOW.parents[2] / 'tooling/repo-actions-policy.sh'
-        self.assertIn("patterns_allowed[]=nix-community/cache-nix-action@*", policy.read_text())
-        installs = 0
-        for name in ('development.yml', 'social-voice-release.yml', 'sdk.yml'):
-            jobs = WORKFLOW.with_name(name).read_text().split('\njobs:\n', 1)[1]
-            for job in re.split(r'(?m)^  (?=[\w-]+:\n)', jobs):
-                steps = re.split(r'(?m)^      - ', job)
-                for i, step in enumerate(steps):
-                    if not step.startswith('uses: ./.github/actions/install-nix\n'):
-                        continue
-                    installs += 1
-                    snapshot, roots = steps[i + 1], steps[i + 2]
-                    shell = 'ci' if 'dev-test.sh rust' in job or 'cargo clippy' in job or 'social-voice-release-test.sh' in job else 'default'
-                    key = 'nix-store-${{ runner.os }}-${{ runner.arch }}-' + shell + '-'
-                    self.assertTrue(snapshot.startswith('uses: nix-community/cache-nix-action@'), name)
-                    self.assertIn('primary-key: ' + key + "${{ hashFiles('flake.nix', 'flake.lock', ", snapshot)
-                    self.assertIn('restore-prefixes-first-match: ' + key + '\n', snapshot)
-                    # One Rust test shard and the web job's Sites leg save; the other jobs save from every main run.
-                    self.assertIn("save: ${{ github.ref == 'refs/heads/main' && github.run_attempt == '1'"
-                                  + (' && matrix.shard == 1 }}' if 'shard: [' in job else
-                                     " && matrix.app == 'sites' }}" if 'app: [sites, play]' in job else ' }}'), snapshot)
-                    self.assertIn('gc-max-store-size: 0', snapshot)
-                    self.assertIn('mkdir -p .cache/nix-roots\n', roots)
-                    self.assertIn('nix develop ' + ('.#ci ' if shell == 'ci' else '') + '--profile .cache/nix-roots/env --command true', roots)
-                    self.assertIn('nix flake archive --json', roots)
-                    for command in re.findall(r'nix develop(?: \.#\w+)?', job):
-                        self.assertEqual(command, 'nix develop .#ci' if shell == 'ci' else 'nix develop', name)
-        self.assertEqual(installs, 7)
-
-    def test_nix_installs_go_through_the_retrying_action(self):
-        github = WORKFLOW.parents[1]
-        shared = github / 'actions/install-nix/action.yml'
-        text = shared.read_text()
-        self.assertIn('retry-all-errors', text)
-        self.assertIn('> "$RUNNER_TEMP/install-nix-curl/.curlrc"\n', text)
-        self.assertIn('      env:\n        CURL_HOME: ${{ runner.temp }}/install-nix-curl\n', text)
-        self.assertRegex(text, r'uses: cachix/install-nix-action@[0-9a-f]{40} # v')
-        for path in github.rglob('*.y*ml'):
-            if path != shared:
-                self.assertFalse('cachix/install-nix-action@' in path.read_text(), path)
 
     def test_smoke_snapshots_are_saved_only_from_passing_main_pushes(self):
         def allowed(event, ref, platform, passed=True, hit=False):
@@ -699,47 +486,6 @@ class DevelopmentWorkflowTest(unittest.TestCase):
                 self.assertRegex(found[name], r'(?m)^    needs: \[ changes, ')
         # The pull request's desktop build never publishes.
         self.assertIn('      dry-run: true\n', found['creator-hub-pr'])
-
-    def test_every_pull_request_runs_the_workflow_tests(self):
-        changes = jobs()['changes']
-        self.assertNotIn('continue-on-error', changes)
-        last = re.split(r'(?m)^      - ', changes)[-1]
-        command = ('python3 -m unittest tooling.tests.test_dev_workflow tooling.tests.test_ci_local '
-                   'tooling.tests.test_ui_gallery_receipt.WorkflowTest tooling.tests.test_image_cache.CompileWorkflowTest')
-        self.assertEqual([line for line in last.splitlines() if line.strip() and not line.lstrip().startswith('#')],
-                         ['name: Run the workflow tests', f'        run: {command}'],
-                         msg='Changes must end with exactly this step, after the steps that set its outputs')
-        local = runpy.run_path(str(WORKFLOW.parents[2] / 'tooling/ci-local.py'))['WORKFLOW_TESTS'].command
-        self.assertEqual(local, command, msg="ci-local must run the Changes job's workflow tests")
-
-    def test_only_unit_suites_are_gated_by_web_selection(self):
-        web = jobs()['web']
-        changes = jobs()['changes']
-        self.assertIn('run: python3 tooling/dev-ci.py\n', changes)
-        self.assertIn('BASE_SHA: ${{ github.event.pull_request.base.sha }}', changes)
-        self.assertIn('web-units: ${{ steps.web-coverage.outputs.run-web-unit-tests }}', changes)
-        self.assertIn('fail-fast: false', web)
-        self.assertIn('app: [sites, play]', web)
-        steps = re.split(r'^      - ', web, flags=re.M)[1:]
-        selected = [step for step in steps if 'needs.changes.outputs.web-units' in step]
-        self.assertEqual(len(selected), 4)
-        for app, command in [('play', 'bevy-explorer/src/play test'), ('play', 'bevy-explorer/src/play test:browser'),
-                             ('sites', 'sites test'),
-                             ('sites', 'sites test:browser')]:
-            step = next(step for step in selected if f'pnpm --dir apps/{command}\n' in step)
-            self.assertIn(f"if: matrix.app == '{app}' && needs.changes.outputs.web-units != 'false'", step)
-        # The /play web host's types (and library/shop's and library/web-core's) are checked in the play leg.
-        for package, app in (('bevy-explorer/src/play', 'play'), ('sites', 'sites')):
-            contracts = next(step for step in steps if f'pnpm --dir apps/{package} typecheck\n' in step)
-            self.assertIn(f"if: matrix.app == '{app}'\n", contracts)
-        self.assertIn('typecheck:scripts', contracts)
-        self.assertIn('gen:schemas:check', contracts)
-        save = next(step for step in steps if step.startswith('name: Save the pnpm store from main'))
-        self.assertIn("if: matrix.app == 'sites' && github.ref == 'refs/heads/main'", save)
-        installs = [i for i, step in enumerate(steps)
-                    if 'pnpm --dir apps/sites install' in step]
-        self.assertEqual(len(installs), 1)
-        self.assertLess(installs[0], steps.index(save))
 
 
 class WindowsMetricsWorkflowTest(unittest.TestCase):

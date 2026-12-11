@@ -60,13 +60,16 @@ _SPEC.loader.exec_module(shared_inputs)
 
 MANIFEST = 'sites-play.json'
 PARTS = ('engine', 'bridge-scene', 'movement-scene', 'service_worker.js', 'preview_realm.js', 'avatar-preview')
+# Compile-only inputs for the WASM engine cache key: excludes CI workflow YAML and unrelated
+# packaging scripts so workflow/HUD edits do not invalidate compiled WASM engines.
+ENGINE_INPUTS = (COMMERCE_WIRE, 'apps/bevy-explorer/build-web.py',
+                 'apps/bevy-explorer/install-web-tools.py', 'flake.lock', 'infra/packages/tools.nix')
 # Source is maintained here. Hash its tracked files directly, alongside the build tools and
 # configuration (the flake lock and package set pin the protoc and wasm-pack the web job
 # builds with); generated outputs and local overrides are excluded.
-INPUTS = (COMMERCE_WIRE, 'apps/bevy-explorer/build-web.py',
-          'apps/bevy-explorer/install-web-tools.py',
+INPUTS = (*ENGINE_INPUTS,
           'apps/bevy-explorer/install-linux-deps.py', 'apps/bevy-explorer/install-tools.sh',
-          '.github/actions/bevy-explorer-tools/action.yml', 'flake.lock', 'infra/packages/default.nix', 'infra/packages/tools.nix',
+          '.github/actions/bevy-explorer-tools/action.yml', 'infra/packages/default.nix',
           'tooling/play-artifact.py', 'tooling/hud_shared_inputs.py',
           '.github/workflows/bevy-explorer-ci.yml')
 TOOLCHAINS = ('rust-toolchain', 'rust-toolchain.toml')
@@ -120,6 +123,7 @@ def read_json(path):
 
 def input_files(root=ROOT, revision=None, engine_only=False, preview=False):
     shared = shared_inputs.input_hashes(root, revision) if not engine_only else {}
+    required_inputs = ENGINE_INPUTS if engine_only else INPUTS
     def selected(path):
         # Native npm packaging is not consumed by the web builder or WASM. The tracked bindings are not
         # either: the build regenerates them from crates/system_api_types, and verify() compares the
@@ -140,7 +144,7 @@ def input_files(root=ROOT, revision=None, engine_only=False, preview=False):
             if (engine_only and not preview) or path.endswith('.md') or path.startswith(PREVIEW_OUTPUTS):
                 return False
             return not (engine_only and path.startswith(PREVIEW_PAGE))
-        return (path.startswith((SOURCE, VENDOR, *LIBRARY_CRATES, PROTO, '.cargo/')) or path in shared or path in INPUTS
+        return (path.startswith((SOURCE, VENDOR, *LIBRARY_CRATES, PROTO, '.cargo/')) or path in shared or path in required_inputs
                 # bevy-ci.py selects the web lane for these paths and drops markdown.
                 or (not engine_only and ((path.startswith(BRIDGE_INPUTS) and not path.endswith('.md'))
                                         or path == 'tooling/check-local-hashing.mjs'))
@@ -158,7 +162,7 @@ def input_files(root=ROOT, revision=None, engine_only=False, preview=False):
                     raise ValueError(f'Unsupported Explorer source input: {path}')
                 entries.append((path, oid))
         names = {path for path, _ in entries}
-        if not set(INPUTS).issubset(names):
+        if not set(required_inputs).issubset(names):
             # Historical runs before this contract cannot supply an artifact;
             # reject them before loading the full Explorer source.
             raise ValueError('Incomplete Explorer source inputs')
@@ -183,7 +187,7 @@ def input_files(root=ROOT, revision=None, engine_only=False, preview=False):
             tracked = [p.relative_to(root).as_posix() for base in (SOURCE, VENDOR, *LIBRARY_CRATES, PROTO, '.cargo')
                        for p in ([root / base] if (root / base).is_file() else (root / base).rglob('*'))
                        if p.is_file()]
-            tracked += list(INPUTS) + list(shared)
+            tracked += list(required_inputs) + list(shared)
             if not engine_only or preview:
                 tracked += [p.relative_to(root).as_posix() for p in (root / PREVIEW).rglob('*') if p.is_file()]
             if not engine_only:
@@ -200,7 +204,7 @@ def input_files(root=ROOT, revision=None, engine_only=False, preview=False):
                 raise ValueError(f'Missing or linked Explorer source input: {path}')
             hashes[path] = input_digest(source.read_bytes())
     if not any(path.startswith(SOURCE) for path in hashes) or any(
-            path not in hashes for path in INPUTS):
+            path not in hashes for path in required_inputs):
         raise ValueError('Incomplete Explorer source inputs')
     hashes.update(shared)
     return hashes

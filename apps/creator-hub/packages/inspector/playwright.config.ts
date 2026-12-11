@@ -14,6 +14,9 @@ export default defineConfig({
     navigationTimeout: 90_000,
     trace: process.env.CI ? 'retain-on-failure' : 'off',
     launchOptions: {
+      ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+        ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
+        : {}),
       args: [
         '--disable-dev-shm-usage',
         '--disable-web-security',

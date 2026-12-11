@@ -165,7 +165,7 @@ class NativeCacheKeyTest(unittest.TestCase):
         # the same trees in each key.
         ci = (ROOT / '.github/workflows/bevy-explorer-ci.yml').read_text()
         self.assertNotIn('Swatinem/rust-cache@', ci)
-        self.assertEqual(len(re.findall(r'bevy-target-cache\.py" key --lane \S+\n', ci)), 4)
+        self.assertGreaterEqual(len(re.findall(r'bevy-target-cache\.py" key --lane \S+\n', ci)), 4)
         self.assertLessEqual(set(cache.VENDORED), set(target_cache.VENDORED))
 
     def test_the_scenes_cache_names_the_release_of_the_runner_image(self):

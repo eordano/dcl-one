@@ -71,7 +71,8 @@ SOURCE_FILES = ('Cargo.lock', 'Cargo.toml', '.cargo/config.toml')
 # and FFMPEG_DIR on Windows), plus the flags Cargo hashes into every unit. A tool step that
 # exports a new variable for build scripts adds it here.
 TRACKED_ENV = ('CC', 'CXX', 'AR', 'CFLAGS', 'CXXFLAGS', 'CMAKE', 'PKG_CONFIG_PATH', 'LIBCLANG_PATH', 'FFMPEG_DIR',
-               'CEF_PATH', 'RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS')
+               'CEF_PATH', 'RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS',
+               'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER', 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS')
 KEEP_IN_PROFILE = ('build', 'deps', '.fingerprint')
 KEEP_IN_TARGET = ('CACHEDIR.TAG', '.rustc_info.json')
 MESSAGES = 'cargo-messages'

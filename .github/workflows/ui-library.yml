@@ -13,6 +13,7 @@ concurrency:
 
 permissions:
   contents: read
+  packages: read
 
 jobs:
   # Runs before anything is installed. This workflow holds no secret: it runs pull request code, so it does the
@@ -25,6 +26,7 @@ jobs:
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
     outputs:
       ui_changed: ${{ steps.scope.outputs.ui_changed }}
+      image_web: ${{ steps.images.outputs.web }}
     steps:
       # The scripts run from the merge commit, so a pull request branched before they existed still gets them.
       # The scanned range stays on the pull request head, an ancestor of that commit in the full history.
@@ -32,11 +34,17 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+          filter: blob:none
           # LFS content is fetched by oid below, only for the blobs the range adds or changes.
           lfs: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
+      - name: Resolve Nix-built CI image
+        id: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tooling/ci-image-tag.py resolve web >> "$GITHUB_OUTPUT"
       - name: Select the range and library scope
         id: scope
         env:
@@ -58,8 +66,6 @@ jobs:
           fi
           echo "ui_changed=$changed" >> "$GITHUB_OUTPUT"
           echo "range=$range" >> "$GITHUB_OUTPUT"
-      # Every LFS object a blob of the range points to, in any path and in commits a later one deletes, is
-      # downloaded by oid from this repository's fixed LFS endpoint, so the scan reads each payload locally.
       - name: Prefetch the LFS objects the range points to
         env:
           RANGE: ${{ steps.scope.outputs.range }}
@@ -71,18 +77,11 @@ jobs:
           node library/ui/figma/key-guard.mjs --no-worktree --range "$RANGE" --lfs-objects > "$RUNNER_TEMP/lfs-objects.jsonl"
           LFS_AUTHORIZATION="$authorization" node library/ui/figma/lfs-prefetch.mjs \
             --endpoint "https://github.com/$REPOSITORY.git/info/lfs" --objects "$RUNNER_TEMP/lfs-objects.jsonl"
-      # This unprivileged scan reads the allowlist from the pull request head, never from the merge commit. The
-      # privileged scan in ui-library-key-scan.yml reads it from the default branch, so only main can suppress a url.
       - name: Scan every outgoing commit for Figma urls
         env:
           RANGE: ${{ steps.scope.outputs.range }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: node library/ui/figma/key-guard.mjs --no-worktree --range "$RANGE" --allowlist-from "$HEAD_SHA"
-      # The checks against the Figma capture run where it is readable (locally, after pnpm figma fetch-source). When a
-      # port input changes (the lock outside its provenance text, or a tracked file under library/ui/figma other than
-      # tests, fixtures and Markdown), this step requires the record of their results for exactly those inputs. It also
-      # fails on any head with a lock when a port input names an exempt file, or the validator imports beyond its own
-      # modules, loads code with require or names an exempt path outside its rule, even if no port input changed.
       - name: Require the port verification record when a port input changes
         env:
           EVENT: ${{ github.event_name }}
@@ -109,15 +108,24 @@ jobs:
           ref: ${{ github.sha }}
           lfs: false
           persist-credentials: false
-      # The shared fonts and the shared images are the package's LFS inputs.
       - run: git lfs pull --include "library/ui/foundations/typography/fonts/**,library/ui/assets/**"
       - uses: ./.github/actions/install-nix
       - run: nix build 'git+file:.?lfs=1#ui-gallery' --no-link -L
 
-  library:
+  # Fast static checks (format, lint, typecheck, gallery + HUD tsc, figma mappings) in parallel with tests and gallery build.
+  library-checks:
+    name: UI checks and typecheck
     needs: key-guard
     if: needs.key-guard.outputs.ui_changed == 'true'
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ needs.key-guard.outputs.image_web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 15
+    env:
+      pnpm_config_store_dir: /tmp/pnpm-store
     defaults:
       run:
         working-directory: library/ui
@@ -126,54 +134,108 @@ jobs:
         with:
           ref: ${{ github.sha }}
           lfs: false
-      # Hydrate only library/ui's LFS objects (the foundation fonts and the shared images), never the whole monorepo's.
-      - run: git lfs pull --include "library/ui/**"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-      # Every tracked file under figma/ matches the digest upstream.lock.json pins for it.
       - run: node figma/lock-digests.mjs
-      # The skill installed at the repository root matches its source in figma/agent-kit (dependency-free).
       - run: node figma/agent-kit/cli.mjs check --target ../..
-      - run: corepack enable
       - name: Restore the pnpm store
         id: pnpm-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/pnpm-store
+          path: /tmp/pnpm-store
           key: ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('library/ui/pnpm-lock.yaml') }}
           restore-keys: |
             ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-
       - id: install
-        env:
-          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store from main
         if: github.ref == 'refs/heads/main' && steps.pnpm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/pnpm-store
+          path: /tmp/pnpm-store
           key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
-      - run: pnpm format:check
-      - run: pnpm lint
-      - run: pnpm typecheck
-      # The runtime component gallery has its own config, outside the package's bound tsconfig.json.
-      - run: pnpm exec tsc -p gallery/tsconfig.json
-      - run: pnpm test
-      # Every hand-written mapping names a component of the tracked mapping manifest and reads its properties.
-      # Offline: no capture and no Figma credentials.
-      - run: pnpm --silent figma check-mappings --mapping-only
+      - name: Format, lint, typecheck and mapping checks
+        run: |
+          pnpm format:check & p1=$!
+          pnpm lint & p2=$!
+          pnpm typecheck & p3=$!
+          pnpm exec tsc -p gallery/tsconfig.json & p4=$!
+          pnpm --silent figma check-mappings --mapping-only & p5=$!
+          node node_modules/typescript-7/bin/tsc -p gallery/tsconfig.hud.json & p6=$!
+          status=0
+          for pid in $p1 $p2 $p3 $p4 $p5 $p6; do wait "$pid" || status=1; done
+          exit "$status"
+
+  # 4 parallel Vitest shards inside ci-web (cuts 437s serial Vitest to ~80s).
+  library-test:
+    name: UI unit tests (${{ matrix.shard }}/4)
+    needs: key-guard
+    if: needs.key-guard.outputs.ui_changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ needs.key-guard.outputs.image_web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 15
+    env:
+      pnpm_config_store_dir: /tmp/pnpm-store
+    defaults:
+      run:
+        working-directory: library/ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          lfs: false
+      - run: git lfs pull --include "library/ui/**"
+      - name: Restore the pnpm store
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/pnpm-store
+          key: ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('library/ui/pnpm-lock.yaml') }}
+          restore-keys: |
+            ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test -- --shard=${{ matrix.shard }}/4
+
+  # Builds and verifies the Review + runtime + hosted gallery and uploads the scanned ui-review-<sha> artifact.
+  # Job ID stays `library` so ui-gallery-receipt.py and ui-library-key-scan.yml continue to match it directly.
+  library:
+    needs: key-guard
+    if: needs.key-guard.outputs.ui_changed == 'true'
+    runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ needs.key-guard.outputs.image_web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 20
+    env:
+      pnpm_config_store_dir: /tmp/pnpm-store
+    defaults:
+      run:
+        working-directory: library/ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          lfs: false
+      - run: git lfs pull --include "library/ui/**"
+      - name: Restore the pnpm store
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/pnpm-store
+          key: ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('library/ui/pnpm-lock.yaml') }}
+          restore-keys: |
+            ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-
+      - run: pnpm install --frozen-lockfile
       - run: pnpm review:build
-      # The built gallery works where it is served: catalog and variant navigation and a non-empty render.
       - run: node figma/review/scripts/check-build.mjs figma/review/review-dist
-      # The uploaded build uses a relative base, so the artifact works at the root of a server or under any prefix.
       - run: pnpm review:build --base ./
-      # The runtime gallery builds into review-dist/gallery, so the one artifact below carries both routes.
       - run: pnpm exec vite build --config gallery/vite.config.ts
-      # The same output, served at the root and under a nested prefix: the generated Review navigates and renders;
-      # every runtime example draws in its iframe canvas, media queries follow its width, and the generated route
-      # opens the generated Review. The two gallery checks run side by side, each with its own server and browser
-      # profile, and the step fails when either does.
       - name: Check both routes at the root and under a nested prefix
         run: |
           for prefix in / /nested/prefix/; do
@@ -187,18 +249,11 @@ jobs:
           wait "$root" || status=1
           wait "$nested" || status=1
           exit "$status"
-      # The hosted gallery Sites serves at /ui-gallery/ (infra/packages/ui-gallery.nix), built as that package builds
-      # it, rides in the scanned artifact: an image is published only with a successful key scan of these exact bytes
-      # (tooling/ui-gallery-receipt.py). The digest fails on a hidden path, which the upload would drop unscanned.
       - name: Add the hosted gallery Sites serves to the scanned artifact
         run: |
           pnpm exec vite build --config gallery/vite.config.ts --mode hosted
           node gallery/scripts/hosted-digest.mjs gallery/dist
           cp -R gallery/dist figma/review/review-dist/ui-gallery
-      # The same bytes as a pull request preview serves them (ui-gallery-publish.yml): every file of a type and within
-      # the limits the publisher accepts, so a refusal shows here and not on main, then opened as index.html under a
-      # prefix as deep as ui-gallery/pr/<n>/<sha>/ and the Content-Security-Policy the preview host sends, where any
-      # violation fails. Both only read the build.
       - name: Check the hosted gallery as a preview serves it
         env:
           SITE_DIR: gallery/dist
@@ -206,20 +261,10 @@ jobs:
           python3 -I ../../tooling/ui-gallery-publish.py check
           csp=$(python3 -I ../../tooling/ui-gallery-publish.py csp)
           node gallery/scripts/check-build.mjs gallery/dist --hosted --prefix /ui-gallery/pr/1/0000000000000000000000000000000000000000/ --csp "$csp"
-      # Url check only; ui-library-key-scan.yml checks this artifact for the key, from the default branch.
       - name: Scan the Review build for Figma urls before upload
         run: node figma/key-guard.mjs --no-worktree --no-range --path library/ui/figma/review/review-dist
-      # Named by the commit it was built for, which ui-library-key-scan.yml downloads by that same SHA.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui-review-${{ github.event.pull_request.head.sha || github.sha }}
           path: library/ui/figma/review/review-dist
-          # A main build stays the receipt for its gallery bytes until the gallery changes again
-          # (tooling/ui-gallery-receipt.py), so it is kept longer.
           retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
-      # The gallery's HUD canvas compiles the Explorer HUD, checked under the profile and the TypeScript 7 its hosts
-      # use. Last, and run whatever check failed before it, so a type error here hides no other one; not after a
-      # failed install, which leaves nothing to check with.
-      - name: Type-check the gallery's HUD canvas
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: node node_modules/typescript-7/bin/tsc -p gallery/tsconfig.hud.json

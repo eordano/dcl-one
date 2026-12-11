@@ -2,6 +2,9 @@ name: E2E
 on:
   workflow_call:
     inputs:
+      image-web:
+        type: string
+        required: true
       inspector:
         type: boolean
         default: true
@@ -24,6 +27,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: creator-hub-e2e-${{ github.ref }}
@@ -41,36 +45,35 @@ jobs:
   # runner has 4 vCPU/16GB against macOS arm64's 3 vCPU/7GB at a tenth the
   # billed minutes. Only e2e-creator-hub needs darwin, to package the .app.
   e2e-inspector:
+    name: e2e-inspector (${{ matrix.shard }}/${{ inputs.inspector-specs != '' && 1 || 4 }})
     if: inputs.inspector
-    timeout-minutes: 30
-    # Not ubuntu-latest: Playwright 1.60 had no Chromium build for Ubuntu 26.04. The suite now runs 1.62,
-    # so this can move to ubuntu-latest once a run there is green.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ inputs.inspector-specs != '' && fromJSON('[1]') || fromJSON('[1, 2, 3, 4]') }}
     runs-on: ${{ vars.RUNNER_LINUX_X86_UBUNTU_24_04 || 'ubuntu-24.04' }}
+    container:
+      image: ${{ inputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/creator-hub-setup
         id: setup
         with:
-          cache-playwright: 'true'
+          in-container: 'true'
 
       - name: install
         if: steps.setup.outputs.node-modules-cache-hit != 'true'
         run: make install
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
 
       # Provides index.html + copied runtime assets; the JS bundle is rebuilt below.
       - uses: ./.github/actions/creator-hub-download-build
 
-      # chromium only: it is the sole engine the suite launches (playwright.config.ts).
-      - name: install Playwright browsers
-        run: pnpm exec playwright install --with-deps chromium
-
-      # The UI Designer code-mode e2e needs the wasm parser that --production drops, so
-      # e2e rebuilds a dev bundle (~74s) instead of reusing download-build's production
-      # one. Cache that dev bundle so re-runs and PRs that don't touch inspector/asset-packs
-      # source skip the rebuild. The key MUST cover every input that feeds the bundle: a
-      # miss is cheap (rebuild below), but a STALE hit would silently serve wrong code to
-      # e2e. Store the hashed UI media (public/shared-media, when the build emits it) alongside the
-      # JavaScript and CSS that reference it.
       - name: Cache inspector dev bundle
         id: inspector-dev-bundle
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -79,10 +82,8 @@ jobs:
             apps/creator-hub/packages/inspector/public/bundle.js
             apps/creator-hub/packages/inspector/public/bundle.css
             apps/creator-hub/packages/inspector/public/shared-media
-          # Single line on purpose: newlines inside a ${{ }} expression are brittle.
           key: inspector-e2e-devbundle-${{ runner.os }}-${{ hashFiles('apps/creator-hub/packages/inspector/src/**', 'apps/creator-hub/packages/creator-hub/renderer/src/atoms/**', 'library/ui/assets/**', 'library/ui/components/**', 'library/ui/foundations/**', 'library/ui/hooks/**', 'library/ui/apps/shop/**', 'library/ui/apps/sites/**', 'library/ui/index.ts', 'library/ui/css-modules.d.ts', 'library/ui/text-styles.ts', 'library/ui/content.helpers.ts', 'library/ui/link.helpers.ts', 'library/ui/package.json', 'library/shop/**', 'library/web-core/**', 'apps/creator-hub/packages/inspector/build.js', 'apps/creator-hub/packages/inspector/build-externals.js', 'apps/creator-hub/packages/inspector/hot-reload.js', 'apps/creator-hub/packages/inspector/bevy-agent-realm.js', 'apps/creator-hub/packages/inspector/package.json', 'apps/creator-hub/packages/asset-packs/src/**', 'apps/creator-hub/packages/asset-packs/package.json', 'apps/creator-hub/tsconfig.one-ui.json', 'apps/creator-hub/pnpm-lock.yaml', 'apps/creator-hub/pnpm-workspace.yaml') }}
 
-      # The key hashes the LFS pointer files, so the media is needed only to rebuild.
       - name: Check out shared UI media
         if: steps.inspector-dev-bundle.outputs.cache-hit != 'true'
         run: git lfs pull --include 'library/ui/assets/**,library/ui/apps/sites/assets/**,library/ui/foundations/**'
@@ -96,22 +97,26 @@ jobs:
         run: |
           cd packages/inspector
           node ../../scripts/serve-static.js public 8000 &
-          sleep 5
+          sleep 3
 
       - name: e2e
-        timeout-minutes: 20
-        run: make test-inspector-e2e E2E_SPECS="$SPECS"
+        timeout-minutes: 15
+        run: |
+          if [ -n "$SPECS" ]; then
+            make test-inspector-e2e E2E_SPECS="$SPECS"
+          else
+            cd packages/inspector && pnpm run test:e2e -- --shard=${{ matrix.shard }}/4 --pass-with-no-tests
+          fi
         env:
           SPECS: ${{ inputs.inspector-specs }}
           NODE_OPTIONS: "--max-old-space-size=8192"
           E2E_CONTENT_URL: https://builder-items.decentraland.zone
 
-      # Diagnostics for the flaky "app never becomes visible" failure.
       - name: upload e2e diagnostics
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: inspector-e2e-diagnostics
+          name: inspector-e2e-diagnostics-${{ matrix.shard }}
           path: apps/creator-hub/packages/inspector/test-results
           if-no-files-found: ignore
           retention-days: 3

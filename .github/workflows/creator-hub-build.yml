@@ -1,8 +1,14 @@
 name: Build
-on: [ workflow_call ]
+on:
+  workflow_call:
+    inputs:
+      image-web:
+        type: string
+        required: true
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: creator-hub-build-${{ github.ref }}
@@ -18,12 +24,17 @@ defaults:
 jobs:
   build:
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ inputs.image-web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/creator-hub-setup
         id: setup
         with:
-          cache-protoc: 'true'
+          in-container: 'true'
 
       - name: install
         if: steps.setup.outputs.node-modules-cache-hit != 'true'
@@ -115,7 +126,7 @@ jobs:
 
       - name: build creator-hub
         if: steps.build-cache.outputs.cache-hit != 'true'
-        run: make build-creator-hub
+        run: pnpm --dir packages/creator-hub run --parallel '/^build:(main|preload|renderer)$/'
         env:
           NODE_OPTIONS: "--max-old-space-size=8192"
 

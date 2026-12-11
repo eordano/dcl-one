@@ -88,6 +88,8 @@ def main(argv=None):
                         help='Parallel worker count (default: os.cpu_count())')
     parser.add_argument('--timeout', type=int, default=600,
                         help='Per-module timeout in seconds (0 disables; default 600)')
+    parser.add_argument('--shard', default='',
+                        help='Optional shard selector i/n (1-based) over size-sorted test modules')
     parser.add_argument('-v', '--verbose', action='store_true')
     args = parser.parse_args(argv)
 
@@ -97,6 +99,20 @@ def main(argv=None):
     except ValueError as error:
         print(f'run-unittest-parallel.py: {error}', file=sys.stderr)
         return 1
+
+    if args.shard:
+        try:
+            idx_s, total_s = args.shard.split('/', 1)
+            idx, total = int(idx_s), int(total_s)
+            if not (1 <= idx <= total):
+                raise ValueError
+        except ValueError:
+            print(f'run-unittest-parallel.py: invalid --shard {args.shard!r} (expected i/n)', file=sys.stderr)
+            return 2
+        files = [f for pos, f in enumerate(files) if (pos % total) == (idx - 1)]
+        if not files:
+            print(f'Shard {args.shard}: 0 test modules assigned.', flush=True)
+            return 0
 
     workers = max(1, min(len(files), args.jobs or os.cpu_count() or 1))
     started = time.monotonic()

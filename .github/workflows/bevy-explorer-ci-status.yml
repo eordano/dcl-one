@@ -1,22 +1,10 @@
 # The build and tests sections of a pull request's CI status comment, from its Bevy Explorer / CI
-# runs. Only a pull request that changes the explorer gets the comment: a run whose *Changes* job
-# selected no explorer job (a backend-only or sites-only change, which CI runs for its image jobs)
-# writes nothing. The Results App writes the performance section from performance-testing. The sections are written
-# with .github/actions/bevy-explorer-ci-status, which keeps the one comment per pull request.
+# runs. Only a pull request that changes the explorer gets the comment.
 #
-# `requested`: once *Changes* has selected an explorer job, both sections go to pending, so the
-# previous run's links never linger as current. Jobs without write permission then wait for the
-# test jobs and for the build jobs (explorer-section-ended.sh), and each section is written when
-# its jobs end, because the image jobs and the preview publication often keep the run going for
-# minutes more. The early build section shows the preview as publishing, with no link; a run that
-# has ended gets no early section, so it cannot replace the report's link. `completed`: both
-# sections are filled from the
-# run's jobs and artifacts (the trusted Actions API; the run's own code reaches the comment only as
-# job and artifact names, rendered inside table cells). A run of a commit the pull request
-# has moved past says nothing, so a delayed report cannot restore an older preview.
-#
-# This runs in the base context with write permission after the CI run, which has none, and
-# checks out only the action, at the workflow's own commit (the default branch's).
+# `requested`: marks both sections pending so previous links never linger.
+# `completed`: fills both sections from the run's jobs and artifacts.
+# Polling jobs were removed: with fast CI runs, reporting on completion eliminates ~760 h/2wk of
+# idle polling runners.
 name: Bevy Explorer / CI status
 'on':
   workflow_run:
@@ -27,8 +15,7 @@ jobs:
   resolve:
     name: Resolve
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
-    # The `requested` probe waits for *Changes*, which runs after the integration guards.
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -61,11 +48,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-          WAIT_SECONDS: ${{ github.event.action == 'requested' && '600' || '0' }}
+          WAIT_SECONDS: ${{ github.event.action == 'requested' && '300' || '0' }}
         run: |
           selected=$(bash .github/actions/bevy-explorer-ci-status/explorer-run-selected.sh)
           echo "selected=$selected"
           echo "selected=$selected" >> "$GITHUB_OUTPUT"
+
   pending:
     name: Pending
     needs: resolve
@@ -99,203 +87,7 @@ jobs:
           pr-number: ${{ needs.resolve.outputs.pr }}
           sections-dir: pending
           github-token: ${{ github.token }}
-  tests-ended:
-    name: Tests ended
-    needs: [resolve, pending]
-    if: github.event.action == 'requested' && needs.resolve.outputs.pr != '' && needs.resolve.outputs.selected == 'true'
-    runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
-    # The wait budget of the step below, and the checkout.
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      ended: ${{ steps.ended.outputs.ended }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          sparse-checkout: .github/actions/bevy-explorer-ci-status
-          sparse-checkout-cone-mode: false
-      - name: Wait until the test jobs end
-        id: ended
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          SECTION: tests
-          # A run whose tests take longer gets its tests section from the completed run, as before.
-          WAIT_SECONDS: '2400'
-        run: |
-          ended=$(bash .github/actions/bevy-explorer-ci-status/explorer-section-ended.sh)
-          echo "ended=$ended"
-          echo "ended=$ended" >> "$GITHUB_OUTPUT"
-  tests:
-    name: Tests
-    needs: [resolve, tests-ended]
-    if: needs.tests-ended.outputs.ended == 'true'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      PR_NUMBER: ${{ needs.resolve.outputs.pr }}
-      # The preview link's launch options: the deployment a preview opens against.
-      PREVIEW_QUERY: ${{ vars.BEVY_PREVIEW_QUERY }}
-      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
-      RUN_ID: ${{ github.event.workflow_run.id }}
-      RUN_URL: ${{ github.event.workflow_run.html_url }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          sparse-checkout: .github/actions/bevy-explorer-ci-status
-          sparse-checkout-cone-mode: false
-      - name: Compose the tests section from the run's jobs
-        env:
-          RUN_FILE: run.json
-          JOBS_FILE: jobs.json
-          ARTIFACTS_FILE: artifacts.json
-          OUT_DIR: sections
-        run: |
-          gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json
-          # Only the tests section is used: the build section waits for the completed run.
-          echo '{}' > "$RUN_FILE"
-          echo '{"artifacts":[]}' > "$ARTIFACTS_FILE"
-          mkdir -p sections
-          bash .github/actions/bevy-explorer-ci-status/explorer-ci-sections.sh
-          cat sections/tests.md
-      - name: Check that the run goes on and still matches the PR head
-        id: current
-        run: |
-          state=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '.status')
-          if [ "$state" = completed ]; then
-            echo "::notice::Run $RUN_ID has ended: its report writes the tests section."
-            echo "write=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          live=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid')
-          if [ "$live" = "$HEAD_SHA" ]; then
-            echo "write=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::The run for ${HEAD_SHA:0:7} is older than #$PR_NUMBER's head ${live:0:7}."
-            echo "write=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Update the tests section
-        if: steps.current.outputs.write == 'true'
-        uses: ./.github/actions/bevy-explorer-ci-status
-        with:
-          pr-number: ${{ needs.resolve.outputs.pr }}
-          section: tests
-          github-token: ${{ github.token }}
-          body-file: sections/tests.md
-  build-ended:
-    name: Build ended
-    needs: [resolve, pending]
-    if: github.event.action == 'requested' && needs.resolve.outputs.pr != '' && needs.resolve.outputs.selected == 'true'
-    runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
-    # The wait budget of the step below, and the checkout.
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      ended: ${{ steps.ended.outputs.ended }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          sparse-checkout: .github/actions/bevy-explorer-ci-status
-          sparse-checkout-cone-mode: false
-      - name: Wait until the build jobs end
-        id: ended
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          SECTION: build
-          # A run whose build takes longer gets its build section from the completed run, as before.
-          WAIT_SECONDS: '2400'
-        run: |
-          ended=$(bash .github/actions/bevy-explorer-ci-status/explorer-section-ended.sh)
-          echo "ended=$ended"
-          echo "ended=$ended" >> "$GITHUB_OUTPUT"
-  build:
-    name: Build
-    needs: [resolve, build-ended]
-    if: needs.build-ended.outputs.ended == 'true'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      PR_NUMBER: ${{ needs.resolve.outputs.pr }}
-      # The preview link's launch options: the deployment a preview opens against.
-      PREVIEW_QUERY: ${{ vars.BEVY_PREVIEW_QUERY }}
-      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
-      RUN_ID: ${{ github.event.workflow_run.id }}
-      RUN_URL: ${{ github.event.workflow_run.html_url }}
-      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          sparse-checkout: .github/actions/bevy-explorer-ci-status
-          sparse-checkout-cone-mode: false
-      - name: Compose the build section from the run's jobs and artifacts
-        env:
-          RUN_FILE: run.json
-          JOBS_FILE: jobs.json
-          ARTIFACTS_FILE: artifacts.json
-          OUT_DIR: sections
-        run: |
-          if ! gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" > "$RUN_FILE"; then
-            echo "::warning::Could not verify the web build's checkout for run $RUN_ID attempt $RUN_ATTEMPT."
-            echo '{}' > "$RUN_FILE"
-          fi
-          gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json
-          gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" > artifacts.json
-          # Only the build section is used: the tests section has its own early report.
-          mkdir -p sections
-          bash .github/actions/bevy-explorer-ci-status/explorer-ci-sections.sh
-          cat sections/build.md
-      - name: Check that the run goes on and still matches the PR head
-        id: current
-        run: |
-          # After the run ends its report links the preview, and this section must not replace it.
-          state=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '.status')
-          if [ "$state" = completed ]; then
-            echo "::notice::Run $RUN_ID has ended: its report writes the build section."
-            echo "write=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          live=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid')
-          if [ "$live" = "$HEAD_SHA" ]; then
-            echo "write=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::The run for ${HEAD_SHA:0:7} is older than #$PR_NUMBER's head ${live:0:7}."
-            echo "write=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Update the build section
-        if: steps.current.outputs.write == 'true'
-        uses: ./.github/actions/bevy-explorer-ci-status
-        with:
-          pr-number: ${{ needs.resolve.outputs.pr }}
-          section: build
-          github-token: ${{ github.token }}
-          body-file: sections/build.md
+
   report:
     name: Report
     needs: resolve
@@ -310,7 +102,6 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       PR_NUMBER: ${{ needs.resolve.outputs.pr }}
-      # The preview link's launch options: the deployment a preview opens against.
       PREVIEW_QUERY: ${{ vars.BEVY_PREVIEW_QUERY }}
       HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
       RUN_ID: ${{ github.event.workflow_run.id }}
@@ -337,8 +128,6 @@ jobs:
           fi
           gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json
           gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" > artifacts.json
-          # The run that ready_for_review starts waits for this one and reports the tests this run held.
-          # A closed pull request has no such run: its last run only removes the preview.
           echo '{}' > "$HEAD_RUNS_FILE"
           if [ "$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state --jq '.state')" = OPEN ]; then
             if ! gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" > "$HEAD_RUNS_FILE"; then
@@ -366,5 +155,4 @@ jobs:
         with:
           pr-number: ${{ needs.resolve.outputs.pr }}
           github-token: ${{ github.token }}
-          # build.md, and tests.md when explorer-ci-sections.sh wrote one.
           sections-dir: sections

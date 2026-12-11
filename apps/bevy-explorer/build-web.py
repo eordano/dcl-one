@@ -166,14 +166,16 @@ def web(no_opt=False, engine_cache=None, shared_build=False, performance_profile
     features = web_features(performance_profiler)
     env = build_environment()
     revision = os.environ.get('GITHUB_SHA', 'local')
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         installations = [
             pool.submit(run, *pnpm(), '--dir', scene,
                         'install', '--frozen-lockfile', '--ignore-scripts', env=env)
             for scene in ('react-web', 'react-web/bridge-scene', 'movement-scene')
         ]
+        # Engine and avatar preview use separate Cargo workspaces/targets, so build/restore concurrently.
+        preview_future = pool.submit(prepare_preview, no_opt, preview_cache, shared_build, env)
         engine = prepare_engine(no_opt, engine_cache, shared_build, features, env)
-        preview = prepare_preview(no_opt, preview_cache, shared_build, env)
+        preview = preview_future.result()
         for installation in installations:
             installation.result()
     # What scenes run in (engine/pkg-guest, engine/pkg-rewrite): built here, or taken from a build
@@ -191,18 +193,24 @@ def web(no_opt=False, engine_cache=None, shared_build=False, performance_profile
         raise SystemExit('Sandbox worker must have one entry point and export nothing')
     # Relative URLs allow the same build at / or a gateway subpath. No upstream CDN stamping.
     web_env = {**env, 'PUBLIC_URL': '', 'SCENE_BASE_URL': '../'}
-    run(*pnpm(), '--dir', 'react-web', 'run', 'build', env=web_env)
-    run(*pnpm(), '--dir', 'react-web/bridge-scene',
-        '--filter', '@dcl/hashing', 'build', env=web_env)
-    run('node', str(ROOT / 'tooling/check-local-hashing.mjs'),
-        str(SOURCE / 'react-web/bridge-scene'), env=web_env)
     # Node 25+ ships a localStorage global (empty without --localstorage-file) that
     # vitest keeps over jsdom's; CI runs Node 24, so the tests see it switched off.
     node_options = ' '.join(filter(None, [env.get('NODE_OPTIONS'), '--no-experimental-webstorage']))
-    run(*pnpm(), '--dir', 'react-web', 'run', 'test', env={**web_env, 'NODE_OPTIONS': node_options})
-    run(*pnpm(), '--dir', 'react-web/bridge-scene', 'run', 'bundle', env=web_env)
-    # The engine's default portable on every web host, versioned with it (scripts/scene-export.mjs).
-    run(*pnpm(), '--dir', 'movement-scene', 'run', 'export-web', env=web_env)
+    def build_bridge():
+        run(*pnpm(), '--dir', 'react-web/bridge-scene', '--filter', '@dcl/hashing', 'build', env=web_env)
+        run('node', str(ROOT / 'tooling/check-local-hashing.mjs'),
+            str(SOURCE / 'react-web/bridge-scene'), env=web_env)
+        run(*pnpm(), '--dir', 'react-web/bridge-scene', 'run', 'bundle', env=web_env)
+    # Disjoint outputs (deploy/web assets, bridge-scene, movement-scene) + read-only HUD tests run concurrently.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tasks = [
+            pool.submit(run, *pnpm(), '--dir', 'react-web', 'run', 'build', env=web_env),
+            pool.submit(run, *pnpm(), '--dir', 'react-web', 'run', 'test', env={**web_env, 'NODE_OPTIONS': node_options}),
+            pool.submit(build_bridge),
+            pool.submit(run, *pnpm(), '--dir', 'movement-scene', 'run', 'export-web', env=web_env),
+        ]
+        for task in tasks:
+            task.result()
     output = APP / 'dist/web'
     if output.exists():
         shutil.rmtree(output)

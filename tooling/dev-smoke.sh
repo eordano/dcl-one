@@ -2,6 +2,7 @@
 # Run in a fresh checkout: nix develop --command bash tooling/dev-smoke.sh
 set -euo pipefail
 export FOUNDATION_DEV_PROFILE=offline
+export FOUNDATION_DEV_ROOT="${FOUNDATION_DEV_ROOT:-$(git rev-parse --show-toplevel)}"
 trap 'foundation-dev down' EXIT
 foundation-dev up
 foundation-dev wait --timeout "${FOUNDATION_DEV_STARTUP_TIMEOUT:-3600}"

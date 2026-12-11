@@ -70,18 +70,22 @@ get-protobuf-version:
 install-protoc: $(PROTOC)
 
 $(PROTOC):
-	mkdir -p node_modules/.bin/protobuf
-	@echo "Downloading protoc $(PROTOBUF_VERSION) for $(UNAME_S) $(UNAME_M)..."
-	@echo "Target file: $(PROTOBUF_ZIP)"
-	rm -f $(PROTOBUF_ZIP)
-	curl -fsSL --retry 3 --retry-delay 2 -o $(PROTOBUF_ZIP) \
-		https://github.com/protocolbuffers/protobuf/releases/download/v$(PROTOBUF_VERSION)/$(PROTOBUF_ZIP) || \
-		(echo "Failed to download protoc. File size: $$(stat -c%s $(PROTOBUF_ZIP) 2>/dev/null || stat -f%z $(PROTOBUF_ZIP) 2>/dev/null || echo 'N/A')"; exit 1)
-	@echo "Downloaded file size: $$(stat -c%s $(PROTOBUF_ZIP) 2>/dev/null || stat -f%z $(PROTOBUF_ZIP) 2>/dev/null || echo 'N/A') bytes"
-	@file $(PROTOBUF_ZIP) || true
-	unzip -o $(PROTOBUF_ZIP) -d node_modules/.bin/protobuf
-	rm $(PROTOBUF_ZIP)
-	chmod +x $(PROTOC)
+	mkdir -p node_modules/.bin/protobuf/bin
+	@if command -v protoc >/dev/null 2>&1; then \
+		ln -sf "$$(command -v protoc)" "$(PROTOC)"; \
+	else \
+		echo "Downloading protoc $(PROTOBUF_VERSION) for $(UNAME_S) $(UNAME_M)..."; \
+		echo "Target file: $(PROTOBUF_ZIP)"; \
+		rm -f $(PROTOBUF_ZIP); \
+		curl -fsSL --retry 3 --retry-delay 2 -o $(PROTOBUF_ZIP) \
+			https://github.com/protocolbuffers/protobuf/releases/download/v$(PROTOBUF_VERSION)/$(PROTOBUF_ZIP) || \
+			(echo "Failed to download protoc. File size: $$(stat -c%s $(PROTOBUF_ZIP) 2>/dev/null || stat -f%z $(PROTOBUF_ZIP) 2>/dev/null || echo 'N/A')"; exit 1); \
+		echo "Downloaded file size: $$(stat -c%s $(PROTOBUF_ZIP) 2>/dev/null || stat -f%z $(PROTOBUF_ZIP) 2>/dev/null || echo 'N/A') bytes"; \
+		file $(PROTOBUF_ZIP) || true; \
+		unzip -o $(PROTOBUF_ZIP) -d node_modules/.bin/protobuf; \
+		rm $(PROTOBUF_ZIP); \
+		chmod +x $(PROTOC); \
+	fi
 
 protoc: $(PROTOC)
 	mkdir -p $(INSPECTOR_PATH)/src/lib/data-layer/proto/gen

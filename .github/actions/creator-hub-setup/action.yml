@@ -6,6 +6,10 @@ inputs:
     description: Node version
     required: false
     default: '24'
+  in-container:
+    description: Skip setup-node/corepack when already running inside the Nix ci-web container
+    required: false
+    default: 'false'
   cache-protoc:
     description: Cache the protoc binary downloaded by `make install-protoc`
     required: false
@@ -28,11 +32,13 @@ runs:
   using: composite
   steps:
     - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      if: inputs.in-container != 'true'
       with:
         node-version: ${{ inputs.node-version }}
 
     # pnpm at the version apps/creator-hub/package.json pins.
     - name: Enable pnpm
+      if: inputs.in-container != 'true'
       shell: bash
       run: corepack enable
 
