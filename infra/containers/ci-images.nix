@@ -8,8 +8,8 @@
 # - Git LFS filter configured in /etc/gitconfig so `git lfs pull` materializes files out of the box
 # - Chromium wrapped with --no-sandbox --disable-dev-shm-usage for unprivileged Docker runners
 # - Pre-filled writable pnpm content-addressed store (/home/runner/.pnpm-store) in web image
-# - Nightly Cranelift codegen backend (/opt/rust-cranelift) + mold + sccache for fast Rust dev/test builds
-{ pkgs, flakeInputs, catalystVendorDir, catalystCargoArtifacts, bevyVendorDir, bevySources, bevyCargoArtifacts, sitesPnpmDeps, uiGalleryPnpmDeps, imageTools }:
+# - Crane pre-compiled Catalyst (release + dev) and Bevy Explorer deps + mold + sccache
+{ pkgs, flakeInputs, catalystVendorDir, catalystCargoArtifacts, catalystDevDeps, bevyVendorDir, bevySources, bevyCargoArtifacts, bevyWebrtc, sitesPnpmDeps, uiGalleryPnpmDeps, imageTools }:
 let
   inherit (pkgs) lib;
   root = ../..;
@@ -130,10 +130,18 @@ build-users-group =
 substituters = https://cache.nixos.org
 trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
 EOF
+    for f in ${pkgs.fontconfig.out}/etc/fonts/conf.d/*.conf; do
+      ln -sf "$f" "$out/etc/fonts/conf.d/$(basename "$f")"
+    done
     cat > "$out/etc/fonts/conf.d/00-ci-sans.conf" <<'EOF'
 <?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <fontconfig>
+  <match target="font">
+    <edit name="antialias" mode="assign"><bool>true</bool></edit>
+    <edit name="hinting" mode="assign"><bool>true</bool></edit>
+    <edit name="hintstyle" mode="assign"><const>hintslight</const></edit>
+  </match>
   <alias>
     <family>sans-serif</family>
     <prefer><family>Liberation Sans</family></prefer>
@@ -302,11 +310,6 @@ EOF
     components = [ "clippy" "rustfmt" ];
   });
 
-  # Fast nightly toolchain with Cranelift codegen backend for dev/test builds (~2x faster than LLVM).
-  rustCranelift = pkgs.rust-bin.nightly."2026-10-18".minimal.override {
-    extensions = [ "rustc-codegen-cranelift-preview" ];
-  };
-
   # Bevy Explorer WASM nightly toolchain (minimal + wasm32 + rust-src).
   rustWasm = pkgs.rust-bin.nightly."2026-04-15".minimal.override {
     targets = [ "wasm32-unknown-unknown" ];
@@ -346,10 +349,12 @@ EOF
     extraEnv = browserEnv;
   };
 
-  # 2. Catalyst Rust + Cranelift + Pre-vendored crates + PostgreSQL + NATS + Smoke + Tooling image.
+  # 2. Catalyst Rust + Crane pre-compiled dev/release deps + Pre-vendored crates + PostgreSQL + NATS + Smoke + Tooling image.
   rustPkgConfig = lib.makeSearchPath "lib/pkgconfig" [
     pkgs.openssl.dev
     pkgs.libarchive.dev
+    pkgs.attr.dev
+    pkgs.acl.dev
   ];
   rust = mkCiImage {
     name = "dcl-one-ci-rust";
@@ -384,17 +389,22 @@ EOF
     nixPrewarm = [
       pkgs.stdenv
       rustStable
-      rustCranelift
       catalystVendorDir
       catalystCargoArtifacts
+      catalystDevDeps
       pkgs.cargo-deny
       imageTools
     ];
     extraSetup = ''
       mkdir -p opt
-      ln -sf ${rustCranelift} opt/rust-cranelift
+      ln -sf ${catalystDevDeps} opt/catalyst-dev-deps
     '';
     extraEnv = [
+      "AR=ar"
+      "CC=gcc"
+      "CXX=g++"
+      "PKG_CONFIG=pkg-config"
+      "SOURCE_DATE_EPOCH=315532800"
       "LIBCLANG_PATH=${pkgs.llvmPackages.libclang.lib}/lib"
       "OPENSSL_NO_VENDOR=1"
       "OPENSSL_DIR=${pkgs.openssl.dev}"
@@ -402,12 +412,13 @@ EOF
       "OPENSSL_INCLUDE_DIR=${pkgs.openssl.dev}/include"
       "PKG_CONFIG_PATH=${rustPkgConfig}"
       "CATALYST_RUSTY_V8_ARCHIVE=${catalystV8}"
+      "RUSTY_V8_ARCHIVE=${catalystV8}"
       "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=${pkgs.clang}/bin/clang"
       "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=${pkgs.mold}/bin/mold"
     ];
   };
 
-  # 3. Complete Bevy Explorer Native + WASM + Cranelift + Crane pre-compiled Bevy deps image.
+  # 3. Complete Bevy Explorer Native + WASM + Crane pre-compiled Bevy deps image.
   bevyDevOutputs = map (p: lib.getDev p) native.libraries;
   bevyLibOutputs = map (p: lib.getLib p) native.libraries;
   bevyPkgConfig = lib.makeSearchPath "lib/pkgconfig" bevyDevOutputs
@@ -434,11 +445,11 @@ EOF
     nixPrewarm = [
       pkgs.stdenv
       rustStable
-      rustCranelift
       rustWasm
       bevyVendorDir
       bevySources
       bevyCargoArtifacts
+      bevyWebrtc
     ];
     extraLdLibs = bevyLibOutputs ++ browserLdLibs ++ [
       pkgs.mesa
@@ -449,24 +460,25 @@ EOF
     extraSetup = ''
       mkdir -p opt
       ln -sf ${rustWasm} opt/rust-wasm
-      ln -sf ${rustCranelift} opt/rust-cranelift
       ln -sf ${bevyVendorDir} opt/bevy-cargo-vendor
       ln -sf ${bevySources} opt/bevy-sources
       ln -sf ${bevyCargoArtifacts} opt/bevy-crane-artifacts
       printf '%s\n' "${bevyLockSha}" > opt/bevy-cargo-vendor.lock.sha256
     '';
     extraEnv = browserEnv ++ [
-      "CC=${pkgs.llvmPackages_21.clang}/bin/clang"
-      "CXX=${pkgs.llvmPackages_21.clang}/bin/clang++"
+      "AR=ar"
+      "CC=clang"
+      "CXX=clang++"
+      "PKG_CONFIG=pkg-config"
+      "SOURCE_DATE_EPOCH=315532800"
       "LIBCLANG_PATH=${pkgs.llvmPackages_21.libclang.lib}/lib"
       "PKG_CONFIG_PATH=${bevyPkgConfig}"
       "CEF_PATH=${native.cef}"
       "RUSTY_V8_ARCHIVE=${native.v8}"
+      "LK_CUSTOM_WEBRTC=${bevyWebrtc}"
       "VK_ICD_FILENAMES=${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json"
       "WASM_PACK_MODE=no-install"
       "BEVY_WASM_TOOLCHAIN=/opt/rust-wasm/bin"
-      "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=${pkgs.llvmPackages_21.clang}/bin/clang"
-      "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=${pkgs.mold}/bin/mold"
       "LD_LIBRARY_PATH=${native.cef}:${lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.libGL pkgs.alsa-lib pkgs.udev pkgs.libx11 pkgs.libxext pkgs.libxrandr pkgs.libxcursor pkgs.libxi pkgs.libxkbcommon pkgs.wayland ]}"
     ];
   };

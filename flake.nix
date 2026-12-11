@@ -65,9 +65,11 @@
             flakeInputs = [ nixpkgs rust-overlay crane ];
             catalystVendorDir = self.packages.${system}.catalyst.cargoVendorDir;
             catalystCargoArtifacts = self.packages.${system}.catalyst.cargoArtifacts;
+            catalystDevDeps = self.packages.${system}.catalyst.devCargoArtifacts;
             bevyVendorDir = bevy-explorer.cargoVendorDir;
             bevySources = bevy-explorer.sources;
             bevyCargoArtifacts = bevy-explorer.bevy;
+            bevyWebrtc = bevy-explorer.webrtc;
             sitesPnpmDeps = self.packages.${system}.sites.pnpmDeps;
             uiGalleryPnpmDeps = self.packages.${system}.ui-gallery.pnpmDeps;
             imageTools = self.packages.${system}.image-tools;

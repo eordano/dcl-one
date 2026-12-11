@@ -131,17 +131,19 @@ jobs:
               test -w /home/runner/.pnpm-store/v11/index.db
             elif [ "${{ matrix.role }}" = rust ]; then
               rustc --version
-              /opt/rust-cranelift/bin/rustc --version
               cargo --version
+              cargo-deny --version
               test -f /opt/cargo-vendor/config.toml
+              test -f /opt/catalyst-dev-deps/target.tar.zst
               mold --version
               sccache --version
               postgres --version
               nats-server --version
             elif [ "${{ matrix.role }}" = bevy ]; then
               rustc --version
-              /opt/rust-cranelift/bin/rustc --version
               /opt/rust-wasm/bin/rustc --version
+              test -f /opt/bevy-cargo-vendor/config.toml
+              test -f /opt/bevy-crane-artifacts/target.tar.zst
               wasm-bindgen --version
               wasm-opt --version
               clang --version
@@ -150,6 +152,7 @@ jobs:
               sccache --version
               test -d "$CEF_PATH"
               test -f "$RUSTY_V8_ARCHIVE"
+              test -d "$LK_CUSTOM_WEBRTC"
             fi
           '
 

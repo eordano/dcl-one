@@ -66,11 +66,24 @@ let
   };
   cargoVendorDir = craneLib.vendorCargoDeps (common // vendorGit);
   cargoArtifacts = craneLib.buildDepsOnly (common // { inherit cargoVendorDir; });
+  devCargoArtifacts = craneLib.buildDepsOnly (common // {
+    inherit cargoVendorDir;
+    pnameSuffix = "-dev-deps";
+    CARGO_PROFILE = "dev";
+    CARGO_PROFILE_DEV_DEBUG = "0";
+    CARGO_INCREMENTAL = "0";
+    cargoExtraArgs = "--locked --workspace --exclude dcl-scene-cli --exclude dcl-scene-authoring --exclude dcl-scene-build --exclude dcl-preview-tunnel --exclude dcl-preview-tunnel-protocol --all-targets";
+    nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.mold ];
+    buildInputs = common.buildInputs ++ [ pkgs.libarchive ];
+  } // lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isx86_64) {
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=${pkgs.mold}/bin/mold";
+  });
 in craneLib.buildPackage (common // {
   inherit cargoArtifacts cargoVendorDir;
   # `workspace`: what message-router.nix builds its member of this workspace from.
   passthru = {
-    inherit cargoArtifacts cargoVendorDir vendorGit;
+    inherit cargoArtifacts devCargoArtifacts cargoVendorDir vendorGit;
     workspace = { inherit (common) src version cargoToml cargoLock postUnpack; };
   };
   meta.mainProgram = "catalyst";
