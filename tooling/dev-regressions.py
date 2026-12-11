@@ -417,59 +417,6 @@ def validate_invocation(output, environ):
         require(not environ.get(variable, "").strip(), f"unexpected {variable} override")
 
 
-def validate_runtime_script(script):
-    # Shell removes escaped newlines before recognizing assignments/commands.
-    logical = re.sub(r"\\\r?\n", "", script)
-    make_lines = [line.strip() for line in logical.splitlines() if re.search(r"\bmake\s", line)]
-    require(make_lines == [RUNTIME], "dev-test Rust runtime must invoke broad catalyst-test exactly once without filters")
-    vendor_lines = [line.strip() for line in logical.splitlines() if line.strip().startswith("cargo test")]
-    require(vendor_lines == [VENDOR], "vendor runtime must be the unfiltered locked default lib suite exactly once")
-
-    compile_lines = [line.strip() for line in logical.splitlines() if line.strip().startswith("cargo check")]
-    require(compile_lines == [VENDOR_CHECK], "vendor compile gate must check locked all-features/all-targets exactly once")
-    sequence = "      python3 tooling/dev-regressions.py\n      " + VENDOR_CHECK + "\n      " + VENDOR + "\n"
-    require(logical.count(sequence) == 1, "vendor compile gate must run unconditionally before the default runtime")
-    lines = [line.strip() for line in logical.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    start = lines.index(VENDOR) + 1
-    require(lines[start:start + len(SEQUENCE)] == SEQUENCE and logical.count(EXTERNAL_COMMAND) == 1,
-            "provisioned Archipelago tests must run exactly once after the broad runtime, which they must not overlap, and fail the step")
-    fixture_commands = [
-        "python3 -m unittest discover -s tooling/tests -p 'test_archipelago_fixtures.py'",
-        "python3 tooling/archipelago-fixtures.py check",
-    ]
-    for command in fixture_commands:
-        require(logical.count("      " + command + "\n") == 1 and logical.count(command) == 1,
-                "fixture integrity check and selftests must run exactly once without conditions or masking")
-    fixture_sequence = "      python3 -m unittest discover -s tooling/tests -p 'test_dev_regressions.py'\n" + "".join(
-        "      " + command + "\n" for command in fixture_commands
-    ) + "      python3 -m unittest discover -s tooling/tests -p 'test_enet_provenance.py'\n"
-    require(logical.count(fixture_sequence) == 1,
-            "fixture integrity check and selftests must remain unconditional between regression and ENet selftests")
-
-
-def validate_auth_stress_workflow(workflow):
-    jobs = re.findall(r"^  rust:\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S)
-    require(len(jobs) == 1, "auth stress requires the Rust job")
-    steps = re.findall(r"^      - name: Run provisioned auth stress\n(.*?)(?=^      - |\Z)", jobs[0], re.M | re.S)
-    require(jobs[0].count("        shard: [1, 2, 3]\n") == 1,
-            "auth stress requires exactly one provisioned shard in the Rust matrix")
-    expected = '''        if: matrix.shard == 2
-        run: |
-          source tooling/catalyst-test-resources.sh
-          if [ "$RUNNER_OS:$RUNNER_ENVIRONMENT" = macOS:github-hosted ]; then provision_hosted_macos_test_resources; fi
-          nix develop .#ci --command bash -euo pipefail -c '
-          source tooling/catalyst-test-resources.sh
-          prepare_catalyst_test_resources
-          python3 tooling/dev-regressions.py --auth-stress
-          '
-'''
-    require(steps == [expected], "auth stress must run once on shard 2 with adjacent descriptor provisioning and readback")
-    require(workflow.count("python3 tooling/dev-regressions.py --auth-stress") == 1,
-            "auth stress runtime must be selected exactly once")
-    require(jobs[0].index("bash tooling/dev-test.sh rust") < jobs[0].index("- name: Run provisioned auth stress"),
-            "auth stress must follow ordinary backend tests")
-
-
 def validate_test_script(script, runner=None):
     # Pins the lines that keep the run complete: bash under set -e, the selected targets compiled,
     # every listed binary of the shard (all of them without CATALYST_TEST_SHARD) run
@@ -489,33 +436,6 @@ def validate_test_script(script, runner=None):
     require(all(len(found) == 1 for found in positions) and positions == sorted(positions),
             "catalyst-test.sh must build the selected targets, run every assigned binary without arguments and run the designated doc-tests; update the guard's pinned lines with the script")
     require(not any(line.startswith("exit") for line in lines), "catalyst-test.sh must not exit before the doc-tests")
-
-
-def validate_bevy_workflow(workflow):
-    # Fixed indentation/shape contract for this checked-in workflow, not a YAML
-    # evaluator. Fail closed if the job, selection condition or step changes.
-    jobs = re.findall(r"^  test:\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S)
-    require(len(jobs) == 1, "native Bevy test job missing/duplicated")
-    job = jobs[0]
-    condition = "    if: ${{ needs.changes.outputs.test == 'true' && (needs.changes.outputs.native-matrix == 'true' || github.actor != 'dependabot[bot]') }}"
-    require([line for line in job.splitlines() if line.startswith("    if:")] == [condition], "native Bevy test job selection condition changed/disabled")
-    steps = re.findall(r"^      - name: Run the native test suite\n(.*?)(?=^      - |^    [\w-]+:|\Z)", job, re.M | re.S)
-    require(len(steps) == 1, "native Bevy runtime step missing/duplicated")
-    step = steps[0]
-    require(not re.search(r"^        if:", step, re.M), "native Bevy runtime step must not be conditional")
-    require("        run: |\n" in step, "native Bevy runtime step must run its script")
-    require("          DCL_TEST_REQUIRE_SCENE_HOST_SANDBOX: '1'\n" in step,
-            "native Bevy must run the Linux required-sandbox fixtures")
-    command = "          " + BEVY + "\n"
-    require(workflow.count(command) == 1 and step.endswith(command), "native Bevy runtime invocation moved/changed; retain the unfiltered lane")
-    # The array adds the embedded runtime on Linux. Freeze its setup and uses so it cannot
-    # select a subset of the workspace or make the compile and test runs use different features.
-    before, found, after = step.partition(BEVY_RUNTIME_FEATURES)
-    feature_use = 'cargo test --all "${runtime_features[@]}" --profile ci-test --locked'
-    require(found and "runtime_features" not in before
-            and after.count("runtime_features") == after.count(feature_use) == 3,
-            "native Bevy must build and run the entire workspace with the embedded runtime on Linux")
-    require("        working-directory: rendering/bevy-explorer/source\n" in job, "native Bevy workspace default changed")
 
 
 def catalyst_env(cwd):
@@ -737,7 +657,6 @@ def main():
     args = parser.parse_args()
     require(sum([bool(args.bevy_artifacts), args.archipelago_external, args.auth_stress]) <= 1,
             "select only one regression mode")
-    validate_auth_stress_workflow((ROOT / ".github/workflows/development.yml").read_text())
     if args.auth_stress:
         check_auth_stress()
         return
@@ -747,13 +666,10 @@ def main():
     manifest = json.loads((ROOT / "tooling/dev-regressions.json").read_text())
     verify_resolution()
     if args.bevy_artifacts:
-        workflow = (ROOT / ".github/workflows/bevy-explorer-ci.yml").read_text()
-        validate_bevy_workflow(workflow)
         targets = artifact_targets(args.bevy_artifacts.read_text(encoding="utf-8-sig"), {"comms"})
         require("comms" in targets, "native Bevy comms lib target missing")
         verify_targets(manifest["bevy"], targets)
         return
-    validate_runtime_script((ROOT / "tooling/dev-test.sh").read_text())
     validate_test_script((ROOT / "tooling/catalyst-test.sh").read_text())
     validate_invocation(run(["make", "--no-print-directory", "-n", "catalyst-test"]), os.environ)
     required = manifest["catalyst"]

@@ -124,8 +124,6 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     timeout-minutes: 15
-    env:
-      pnpm_config_store_dir: /tmp/pnpm-store
     defaults:
       run:
         working-directory: library/ui
@@ -134,24 +132,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           lfs: false
+      - run: git lfs pull --include "library/ui/**"
       - run: node figma/lock-digests.mjs
       - run: node figma/agent-kit/cli.mjs check --target ../..
-      - name: Restore the pnpm store
-        id: pnpm-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/pnpm-store
-          key: ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('library/ui/pnpm-lock.yaml') }}
-          restore-keys: |
-            ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-
-      - id: install
-        run: pnpm install --frozen-lockfile
-      - name: Save the pnpm store from main
-        if: github.ref == 'refs/heads/main' && steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/pnpm-store
-          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+      - run: pnpm install --frozen-lockfile --prefer-offline
       - name: Format, lint, typecheck and mapping checks
         run: |
           pnpm format:check & p1=$!
@@ -180,8 +164,6 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     timeout-minutes: 15
-    env:
-      pnpm_config_store_dir: /tmp/pnpm-store
     defaults:
       run:
         working-directory: library/ui
@@ -191,15 +173,11 @@ jobs:
           ref: ${{ github.sha }}
           lfs: false
       - run: git lfs pull --include "library/ui/**"
-      - name: Restore the pnpm store
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/pnpm-store
-          key: ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('library/ui/pnpm-lock.yaml') }}
-          restore-keys: |
-            ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm test -- --shard=${{ matrix.shard }}/4
+      - run: pnpm install --frozen-lockfile --prefer-offline
+      - name: Run unit test shard
+        run: |
+          pnpm exec vitest run --shard=${{ matrix.shard }}/4
+          [ "${{ matrix.shard }}" != 1 ] || pnpm exec tsx --test figma/review/test/*.test.ts
 
   # Builds and verifies the Review + runtime + hosted gallery and uploads the scanned ui-review-<sha> artifact.
   # Job ID stays `library` so ui-gallery-receipt.py and ui-library-key-scan.yml continue to match it directly.
@@ -213,8 +191,6 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     timeout-minutes: 20
-    env:
-      pnpm_config_store_dir: /tmp/pnpm-store
     defaults:
       run:
         working-directory: library/ui
@@ -224,14 +200,7 @@ jobs:
           ref: ${{ github.sha }}
           lfs: false
       - run: git lfs pull --include "library/ui/**"
-      - name: Restore the pnpm store
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/pnpm-store
-          key: ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('library/ui/pnpm-lock.yaml') }}
-          restore-keys: |
-            ui-library-pnpm-${{ runner.os }}-${{ runner.arch }}-
-      - run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile --prefer-offline
       - run: pnpm review:build
       - run: node figma/review/scripts/check-build.mjs figma/review/review-dist
       - run: pnpm review:build --base ./

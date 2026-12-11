@@ -118,10 +118,20 @@ jobs:
       CATALYST_TEST_DOC_SHARD: '2'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
+      CARGO_UNSTABLE_CODEGEN_BACKEND: 'true'
+      CARGO_PROFILE_DEV_CODEGEN_BACKEND: cranelift
       FOUNDATION_DEV_STARTUP_TIMEOUT: '120'
       FOUNDATION_DEV_DISPOSABLE_POSTGRES: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Activate Cranelift toolchain and pre-vendored crates
+        run: |
+          echo "/opt/rust-cranelift/bin" >> "$GITHUB_PATH"
+          if [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
+            mkdir -p "$HOME/.cargo"
+            cp /opt/cargo-vendor/config.toml "$HOME/.cargo/config.toml"
+            echo "Using pre-vendored Cargo crates from /opt/cargo-vendor"
+          fi
       - name: Verify the exact public ENet source pin
         if: matrix.shard == 1
         run: python3 tooling/enet-provenance.py
@@ -132,7 +142,7 @@ jobs:
           RUSTUP_HOME: /dev/null
         with:
           workspaces: services/catalyst
-          shared-key: dev-tests-v2-${{ hashFiles('flake.lock') }}
+          shared-key: dev-tests-cranelift-v1-${{ hashFiles('flake.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' && github.run_attempt == '1' && matrix.shard == 1 }}
           cache-on-failure: true
       - name: Guard rusty_v8 build script after partial cache match
@@ -143,7 +153,7 @@ jobs:
       - name: Run backend tests with PostgreSQL and isolated NATS
         env:
           SCCACHE_GHA_ENABLED: 'true'
-          SCCACHE_GHA_VERSION: dcl-dev-rust-tests-v2
+          SCCACHE_GHA_VERSION: dcl-dev-rust-cranelift-v1
           SCCACHE_IDLE_TIMEOUT: '0'
         run: |
           if [ -d services/catalyst/target/debug/deps ] && sccache --start-server; then
@@ -188,6 +198,12 @@ jobs:
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Activate pre-vendored crates when Cargo.lock matches
+        run: |
+          if [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
+            mkdir -p "$HOME/.cargo"
+            cp /opt/cargo-vendor/config.toml "$HOME/.cargo/config.toml"
+          fi
       - name: Restore the Rust dependency cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         env:
@@ -228,12 +244,20 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
+      CARGO_UNSTABLE_CODEGEN_BACKEND: 'true'
+      CARGO_PROFILE_DEV_CODEGEN_BACKEND: cranelift
       FOUNDATION_DEV_STARTUP_TIMEOUT: '1800'
       FOUNDATION_PLAY_WAIT_SECONDS: '1800'
       GH_TOKEN: ${{ github.token }}
-      pnpm_config_store_dir: /tmp/pnpm-store
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Enable Cranelift and pre-vendored crates when Cargo.lock matches
+        run: |
+          echo "/opt/rust-cranelift/bin" >> "$GITHUB_PATH"
+          if [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
+            mkdir -p "$HOME/.cargo"
+            cp /opt/cargo-vendor/config.toml "$HOME/.cargo/config.toml"
+          fi
       - name: Fetch embedded assets from Git LFS
         run: git lfs pull --include="$ERROR_PAGE_LFS,library/ui/apps/sites/assets/**" --exclude=''
       - name: Identify Rust build inputs
@@ -249,29 +273,35 @@ jobs:
             services/catalyst/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: foundation-dev-v3-smoke-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-${{ hashFiles('services/catalyst/Cargo.lock') }}-${{ steps.rust-inputs.outputs.source }}
+          key: foundation-dev-v4-smoke-cranelift-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-${{ hashFiles('services/catalyst/Cargo.lock') }}-${{ steps.rust-inputs.outputs.source }}
           restore-keys: |
-            foundation-dev-v3-smoke-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-${{ hashFiles('services/catalyst/Cargo.lock') }}-
-            foundation-dev-v3-smoke-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-
-      - name: Restore source file times
-        run: python3 tooling/cargo-mtimes.py restore services/catalyst/target
+            foundation-dev-v4-smoke-cranelift-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-${{ hashFiles('services/catalyst/Cargo.lock') }}-
+            foundation-dev-v4-smoke-cranelift-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-
       - name: Restore the pnpm store
         id: pnpm-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: /tmp/pnpm-store
-          key: foundation-dev-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/*/pnpm-lock.yaml', 'apps/bevy-explorer/src/play/pnpm-lock.yaml') }}
-          restore-keys: foundation-dev-pnpm-${{ runner.os }}-${{ runner.arch }}-
+          path: /home/runner/.pnpm-store
+          key: foundation-dev-pnpm-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/sites/pnpm-lock.yaml') }}
+          restore-keys: foundation-dev-pnpm-v2-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore source file times
+        run: python3 tooling/cargo-mtimes.py restore services/catalyst/target
       - name: Start the API and web app without upstream data
         env:
           SCCACHE_GHA_ENABLED: 'true'
-          SCCACHE_GHA_VERSION: dcl-dev-smoke-v2
+          SCCACHE_GHA_VERSION: dcl-dev-smoke-cranelift-v1
           SCCACHE_IDLE_TIMEOUT: '0'
         run: |
           if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
           bash tooling/dev-smoke.sh
       - name: Run Sites end-to-end tests against the development stack
         run: bash tooling/dev-test.sh e2e
+      - name: Save the pnpm store from main
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pnpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.pnpm-store
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
       - name: Show service logs on failure
         if: failure()
         run: |
@@ -288,12 +318,6 @@ jobs:
           name: development-logs-${{ runner.os }}-${{ runner.arch }}
           path: .cache/dev/*.log
           retention-days: 7
-      - name: Save the pnpm store from main
-        if: github.ref == 'refs/heads/main' && steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/pnpm-store
-          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
       - name: Prune and save smoke snapshot on main
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
         run: |
@@ -353,25 +377,21 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     timeout-minutes: 15
-    env:
-      pnpm_config_store_dir: /tmp/pnpm-store
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fetch embedded docs/error assets from Git LFS
         if: matrix.app == 'sites'
         run: git lfs pull --include="apps/sites/content/docs/creator/images/wearables-and-emotes/creating-wearables/19_skin_uv.webp,${ERROR_PAGE_LFS}" --exclude=''
-      - name: Restore the pnpm store
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/pnpm-store
-          key: foundation-dev-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/*/pnpm-lock.yaml', 'apps/bevy-explorer/src/play/pnpm-lock.yaml') }}
-          restore-keys: foundation-dev-pnpm-${{ runner.os }}-${{ runner.arch }}-
       - name: Install web dependencies
         run: |
-          pnpm --dir apps/bevy-explorer/src/play install --frozen-lockfile
-          [ "${{ matrix.app }}" != sites ] || pnpm --dir apps/sites install --frozen-lockfile
+          pnpm --dir apps/bevy-explorer/src/play install --frozen-lockfile --prefer-offline
+          pnpm --dir apps/sites install --frozen-lockfile --prefer-offline
       - name: Run unit test shard
-        run: pnpm --dir "${{ matrix.dir }}" test -- --shard=${{ matrix.shard }}/${{ matrix.total }}
+        run: |
+          if [ "${{ matrix.app }}" = play ] && [ "${{ matrix.shard }}" = 1 ]; then
+            node apps/bevy-explorer/src/play/scripts/check-generated.mts
+          fi
+          pnpm --dir "${{ matrix.dir }}" exec vitest run --project "!${{ matrix.app }}-browser" --shard=${{ matrix.shard }}/${{ matrix.total }}
 
   # Browser tests, typechecks and schema checks run in parallel beside the unit shards.
   web-checks:
@@ -389,24 +409,15 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     timeout-minutes: 15
-    env:
-      pnpm_config_store_dir: /tmp/pnpm-store
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fetch embedded docs/error assets from Git LFS
         if: matrix.app == 'sites'
         run: git lfs pull --include="apps/sites/content/docs/creator/images/wearables-and-emotes/creating-wearables/19_skin_uv.webp,${ERROR_PAGE_LFS}" --exclude=''
-      - name: Restore the pnpm store
-        id: pnpm-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/pnpm-store
-          key: foundation-dev-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/*/pnpm-lock.yaml', 'apps/bevy-explorer/src/play/pnpm-lock.yaml') }}
-          restore-keys: foundation-dev-pnpm-${{ runner.os }}-${{ runner.arch }}-
       - name: Install web dependencies
         run: |
-          pnpm --dir apps/bevy-explorer/src/play install --frozen-lockfile
-          [ "${{ matrix.app }}" != sites ] || pnpm --dir apps/sites install --frozen-lockfile
+          pnpm --dir apps/bevy-explorer/src/play install --frozen-lockfile --prefer-offline
+          pnpm --dir apps/sites install --frozen-lockfile --prefer-offline
       - name: Run browser tests
         if: needs.changes.outputs.web-units != 'false'
         run: |
@@ -426,12 +437,6 @@ jobs:
           else
             pnpm --dir apps/bevy-explorer/src/play typecheck
           fi
-      - name: Save the pnpm store from main
-        if: matrix.app == 'sites' && github.ref == 'refs/heads/main' && steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/pnpm-store
-          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
 
   # Scheduled daily macOS coverage (and opt-in on PRs via the `ci:macos` label).
   macos:

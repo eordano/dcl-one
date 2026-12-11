@@ -92,6 +92,7 @@ jobs:
             .github
             tooling
             infra/containers
+            infra/packages
             apps/creator-hub/packages/inspector/test/e2e
             apps/creator-hub/packages/creator-hub/renderer
             apps/creator-hub/packages/creator-hub/e2e

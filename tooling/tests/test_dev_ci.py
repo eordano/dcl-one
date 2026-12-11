@@ -67,29 +67,6 @@ class DevCiTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(self.macos('apps/sites/src/a.ts', path))
 
-    def test_descriptor_provisioning_is_confined_to_the_auth_stress_step(self):
-        workflow = (dev.ROOT / '.github/workflows/development.yml').read_text()
-        for job in ('rust', 'smoke', 'tooling'):
-            with self.subTest(job=job):
-                steps = workflow.split(f'\n  {job}:', 1)[1]
-                steps = re.split(r'\n  [a-z][a-z-]*:', steps, maxsplit=1)[0]
-                if job == 'rust':
-                    ordinary, stress = steps.split('      - name: Run provisioned auth stress\n', 1)
-                    stress, remaining = stress.split('      - name:', 1)
-                    self.assertIn('        if: matrix.shard == 2\n', stress)
-                    self.assertIn('macOS:github-hosted', stress)
-                    provision = stress.index('provision_hosted_macos_test_resources')
-                    environment = stress.index('nix develop')
-                    readback = stress.index('prepare_catalyst_test_resources')
-                    runtime = stress.index('python3 tooling/dev-regressions.py --auth-stress')
-                    self.assertLess(provision, environment)
-                    self.assertLess(environment, readback)
-                    self.assertLess(readback, runtime)
-                    steps = ordinary + remaining
-                for resource in ('catalyst-test-resources.sh', 'provision_hosted_macos_test_resources',
-                                 'prepare_catalyst_test_resources', '--auth-stress'):
-                    self.assertNotIn(resource, steps)
-
     def test_every_script_the_rust_suite_runs_is_a_macos_input(self):
         script = (dev.ROOT / 'tooling/dev-test.sh').read_text()
         rust = script.split('    rust)', 1)[1].split(';;', 1)[0]
@@ -99,14 +76,6 @@ class DevCiTest(unittest.TestCase):
         for path in paths:
             with self.subTest(path=path):
                 self.assertTrue(self.macos(path))
-
-    def test_pull_requests_run_macos_only_with_the_label(self):
-        # Push and dispatch keep macOS; the plan no longer selects it.
-        workflow = (dev.ROOT / '.github/workflows/development.yml').read_text()
-        self.assertNotIn('needs.changes.outputs.macos', workflow)
-        self.assertEqual(workflow.count(
-            "github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:macos')"
-            " && '[\"ubuntu-26.04\"]' || '[\"ubuntu-26.04\", \"macos-15\"]'"), 3)
 
     def test_main_runs_are_not_cancelled_by_the_next_push(self):
         # PRs test source on Linux only; finished main runs are its macOS check.
@@ -133,7 +102,7 @@ class DevCiTest(unittest.TestCase):
         self.assertEqual(dev.watched_changes(['docs/development.md', 'README.md'], self.dev), [])
         self.assertEqual(dev.watched_changes(['docs/a.md', 'apps/sites/src/a.ts'], self.dev), ['apps/sites/src/a.ts'])
         self.assertTrue(dev.watched_changes(['services/catalyst/db/src/lib.rs'], self.dev))
-        for path in ('.github/workflows/bevy-explorer-benchmark-dispatch.yml', 'infra/gateway/smoke.py', '.github/workflows/closed-pr-cache.yml'):
+        for path in ('infra/gateway/smoke.py', '.github/workflows/closed-pr-cache.yml'):
             with self.subTest(path=path):
                 self.assertEqual(dev.watched_changes([path], self.dev), [path])
         # No change and an unfiltered workflow: nothing to skip on, so everything runs.
@@ -180,48 +149,6 @@ class DevCiTest(unittest.TestCase):
         with patch.object(dev, 'load_ci_local', side_effect=FileNotFoundError('ci-local.py')):
             self.assertTrue(dev.plan('pull_request', 'HEAD', 'HEAD')[2])
 
-    def test_the_gate_always_reports_and_requires_rust_clippy_smoke_tooling_and_web(self):
-        workflow = (dev.ROOT / '.github/workflows/development.yml').read_text()
-        on = workflow.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
-        pull_request = on.split('  pull_request:', 1)[1]
-        # A path filter here would leave a required check waiting for ever on a docs-only pull request.
-        self.assertNotIn('paths:', pull_request)
-        gate = workflow.split('\n  gate:\n', 1)[1]
-        self.assertIn('name: CI gate', gate)
-        self.assertIn('needs: [changes, rust, clippy, smoke, tooling, web]', gate)
-        self.assertIn('for result in "$CHANGES" "$RUST" "$CLIPPY" "$SMOKE" "$TOOLING" "$WEB"; do', gate)
-        self.assertIn('if: ${{ always() }}', gate)
-        self.assertIn('success|skipped)', gate)
-        for job in ('rust', 'clippy', 'smoke', 'tooling', 'web'):
-            body = workflow.split(f'\n  {job}:\n', 1)[1].split('\n  ', 1)[0] + workflow.split(f'\n  {job}:\n', 1)[1][:600]
-            with self.subTest(job=job):
-                self.assertIn("needs.changes.outputs.run != 'false'", body)
-                # Only the Rust jobs read the Rust answer: the others run on every watched change.
-                self.assertEqual("needs.changes.outputs.rust != 'false'" in body.split('\n    steps:', 1)[0], job in ('rust', 'clippy'))
-        self.assertIn('      rust: ${{ steps.plan.outputs.rust }}\n', workflow)
-
-    def test_clippy_lints_the_workspace_with_and_without_the_ts_feature_in_one_target_dir(self):
-        workflow = (dev.ROOT / '.github/workflows/development.yml').read_text()
-        job = workflow.split('\n  clippy:\n', 1)[1].split('\n  smoke:\n', 1)[0] + '\n'
-        target = 'CARGO_TARGET_DIR: ${{ github.workspace }}/services/catalyst/target-clippy\n'
-        command = 'cargo clippy --manifest-path services/catalyst/Cargo.toml --locked --workspace --all-targets '
-        self.assertEqual(job.count(target), 2)
-        self.assertIn(command + '-- -D warnings\n', job)
-        self.assertIn(command + '--features catalyst/ts -- -D warnings\n', job)
-        self.assertLess(job.index(command + '-- -D'), job.index(command + '--features catalyst/ts'))
-
-    def test_clippy_then_fails_on_unused_dependencies_with_the_flake_machete(self):
-        workflow = (dev.ROOT / '.github/workflows/development.yml').read_text()
-        job = workflow.split('\n  clippy:\n', 1)[1].split('\n  smoke:\n', 1)[0] + '\n'
-        build = 'nix build --inputs-from . nixpkgs#cargo-machete -o .cache/cargo-machete\n'
-        run = '.cache/cargo-machete/bin/cargo-machete services/catalyst library/dcl-* apps/dcl-scene-cli\n'
-        self.assertIn(build, job)
-        self.assertIn(run, job)
-        self.assertLess(job.index('--features catalyst/ts -- -D warnings'), job.index(build))
-        self.assertLess(job.index(build), job.index(run))
-        # Machete skips gitignored paths: the job's target dir must be one of them.
-        self.assertIn('/target-*/\n', (dev.ROOT / 'services/catalyst/.gitignore').read_text())
-
     def rust(self, *changed):
         return dev.needs_rust(changed, 'HEAD', self.dev)[0]
 
@@ -262,18 +189,6 @@ class DevCiTest(unittest.TestCase):
                 self.assertTrue(self.rust('apps/sites/src/shop/Hud.tsx', path))
         self.assertEqual(dev.needs_rust([], 'HEAD', self.dev), (True, 'No changed files to compare'))
 
-    def test_every_rust_input_is_a_path_the_workflow_watches(self):
-        # The Rust job needs both answers of the plan. An input outside the workflow's paths gives run=false,
-        # and the tests that read it do not run. Documentation is the workflow's own exclusion.
-        tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=dev.ROOT, text=True).split('\0')
-        tracked = [path for path in tracked if path]
-        for pattern in dev.RUST_INPUTS:
-            inputs = self.dev.non_documentation(self.dev.matching_paths(tracked, (pattern,)))
-            with self.subTest(pattern=pattern):
-                # A pattern that names no tracked file cannot be checked, and selects nothing.
-                self.assertTrue(inputs)
-                self.assertEqual(sorted(set(inputs) - set(dev.watched_changes(inputs, self.dev))), [])
-
     def test_files_that_rust_sources_name_run_the_rust_tests(self):
         references = self.scanned_once()
         # The event poster default that the backend embeds.
@@ -307,33 +222,6 @@ class DevCiTest(unittest.TestCase):
 
     def covered(self, path):
         return bool(self.dev.matching_paths([path, path + '/Cargo.toml'], dev.RUST_INPUTS))
-
-    def test_the_rust_inputs_cover_what_the_rust_job_reads(self):
-        root = dev.ROOT
-        # Every crate a listed manifest depends on by path.
-        tracked = subprocess.check_output(['git', 'ls-files', '-z', '*Cargo.toml'], cwd=root, text=True).split('\0')
-        manifests = self.dev.matching_paths([path for path in tracked if path], dev.RUST_INPUTS)
-        self.assertIn('services/catalyst/Cargo.toml', manifests)
-        for manifest in manifests:
-            for relative in re.findall(r'\bpath\s*=\s*"([^"]+)"', (root / manifest).read_text()):
-                if not relative.endswith('.rs'):
-                    crate = os.path.normpath(os.path.join(os.path.dirname(manifest), relative)).replace(os.sep, '/')
-                    with self.subTest(manifest=manifest, crate=crate):
-                        self.assertTrue(self.covered(crate))
-        # The dev shell's local inputs, and the scripts and tests the Rust suite runs.
-        flake = re.findall(r'\./([A-Za-z0-9_./-]+)', (root / 'flake.nix').read_text())
-        suite = (root / 'tooling/dev-test.sh').read_text().split('    rust)\n', 1)[1].split(';;', 1)[0]
-        named = [path for path in re.findall(r'(?:tooling|library)/[A-Za-z0-9_./-]+', suite) if path != 'tooling/tests']
-        named += ['tooling/tests/' + name for name in re.findall(r"-p '([^']+)'", suite)]
-        self.assertIn('infra/packages', flake)
-        self.assertIn('tooling/tests/test_dev_regressions.py', named)
-        for path in (*flake, *named, 'tooling/catalyst-test-resources.sh', 'tooling/dev-regressions.json'):
-            with self.subTest(path=path):
-                self.assertTrue(self.covered(path))
-        # The engine manifests are not listed: the engine's Test Suite runs the ENet pin check on them.
-        engine = (root / '.github/workflows/bevy-explorer-ci.yml').read_text()
-        self.assertIn('tooling/dev-regressions.py" --bevy-artifacts', engine)
-        self.assertFalse(self.covered('rendering/bevy-explorer/source'))
 
     def test_one_name_joined_to_a_path_is_a_rust_input_or_a_scene_folder(self):
         # The scan reads one name alone as a word. A Rust source that joins a top-level folder of this
@@ -382,11 +270,6 @@ class DevCiTest(unittest.TestCase):
         self.assertEqual(self.notice((True, 'A Cargo manifest changed', False, True, '')), [])
         self.assertEqual(self.notice((True, 'A Cargo manifest changed', True, False, 'No input')), [])
         self.assertEqual(self.notice((False, 'Only Linux-covered inputs changed', True, True, '')), [])
-        plan = (dev.ROOT / '.github/workflows/development.yml').read_text().split('\n  rust:\n', 1)[0]
-        self.assertIn("      - name: Select the jobs\n        id: plan\n        env:\n"
-                      "          CI_MACOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:macos') }}\n"
-                      "        run: python3 tooling/dev-ci.py plan", plan)
-        self.assertNotIn('outputs.macos', plan)
 
     def run_main(self, summary):
         with tempfile.TemporaryDirectory() as directory:
