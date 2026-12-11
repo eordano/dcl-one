@@ -101,6 +101,11 @@ jobs:
     needs: key-guard
     if: needs.key-guard.outputs.ui_changed == 'true'
     runs-on: ${{ vars.RUNNER_LINUX_X86 || 'ubuntu-26.04' }}
+    container:
+      image: ${{ needs.key-guard.outputs.image_web }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -109,7 +114,6 @@ jobs:
           lfs: false
           persist-credentials: false
       - run: git lfs pull --include "library/ui/foundations/typography/fonts/**,library/ui/assets/**"
-      - uses: ./.github/actions/install-nix
       - run: nix build 'git+file:.?lfs=1#ui-gallery' --no-link -L
 
   # Fast static checks (format, lint, typecheck, gallery + HUD tsc, figma mappings) in parallel with tests and gallery build.

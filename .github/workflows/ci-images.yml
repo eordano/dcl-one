@@ -63,8 +63,7 @@ jobs:
       fail-fast: false
       matrix:
         role: [web, rust, bevy]
-    runs-on: >-
-      ${{ matrix.role == 'bevy' && (vars.RUNNER_LINUX_X86_UBUNTU_24_04_16CORE || 'ubuntu-24.04-16core') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - name: Reserve disk space for Nix image build

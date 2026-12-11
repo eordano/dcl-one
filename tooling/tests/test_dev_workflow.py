@@ -531,7 +531,7 @@ class RustDependencyWorkflowTest(unittest.TestCase):
 
     def test_checks_both_workspaces_with_the_shared_policy_read_only(self):
         text = self.DEPS.read_text()
-        self.assertIn('\npermissions:\n  contents: read\nconcurrency:', text)
+        self.assertIn('\npermissions:\n  contents: read\n  packages: read\nconcurrency:', text)
         self.assertNotRegex(text, r':\s*write\b|secrets\.')
         for action in re.findall(r'uses: (?!\./)(\S+)', text):
             self.assertRegex(action, r'@[0-9a-f]{40}$')

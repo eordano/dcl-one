@@ -127,11 +127,13 @@ jobs:
       - name: Activate Cranelift toolchain and pre-vendored crates
         run: |
           echo "/opt/rust-cranelift/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.cargo"
+          : > "$HOME/.cargo/config.toml"
           if [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
-            mkdir -p "$HOME/.cargo"
             cp /opt/cargo-vendor/config.toml "$HOME/.cargo/config.toml"
             echo "Using pre-vendored Cargo crates from /opt/cargo-vendor"
           fi
+          printf '\n[profile.dev.package.rind]\ncodegen-backend = "llvm"\n' >> "$HOME/.cargo/config.toml"
       - name: Verify the exact public ENet source pin
         if: matrix.shard == 1
         run: python3 tooling/enet-provenance.py
@@ -150,13 +152,14 @@ jobs:
           if [ -d services/catalyst/target/debug/deps ] && [ "${{ steps.deps.outputs.cache-hit }}" != true ] && ! compgen -G 'services/catalyst/target/debug/gn_out/obj/*rusty_v8*' > /dev/null; then
             rm -rf services/catalyst/target/debug/build/v8-* services/catalyst/target/debug/.fingerprint/v8-*
           fi
+      - uses: ./.github/actions/sccache-env
       - name: Run backend tests with PostgreSQL and isolated NATS
         env:
           SCCACHE_GHA_ENABLED: 'true'
           SCCACHE_GHA_VERSION: dcl-dev-rust-cranelift-v1
           SCCACHE_IDLE_TIMEOUT: '0'
         run: |
-          if [ -d services/catalyst/target/debug/deps ] && sccache --start-server; then
+          if sccache --start-server; then
             export RUSTC_WRAPPER=sccache
           fi
           status=0
@@ -213,6 +216,7 @@ jobs:
           shared-key: dev-clippy-v2-${{ matrix.mode }}-${{ hashFiles('flake.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
           cache-on-failure: true
+      - uses: ./.github/actions/sccache-env
       - name: Run clippy
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/services/catalyst/target-clippy
@@ -254,10 +258,12 @@ jobs:
       - name: Enable Cranelift and pre-vendored crates when Cargo.lock matches
         run: |
           echo "/opt/rust-cranelift/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.cargo"
+          : > "$HOME/.cargo/config.toml"
           if [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
-            mkdir -p "$HOME/.cargo"
             cp /opt/cargo-vendor/config.toml "$HOME/.cargo/config.toml"
           fi
+          printf '\n[profile.dev.package.rind]\ncodegen-backend = "llvm"\n' >> "$HOME/.cargo/config.toml"
       - name: Fetch embedded assets from Git LFS
         run: git lfs pull --include="$ERROR_PAGE_LFS,library/ui/apps/sites/assets/**" --exclude=''
       - name: Identify Rust build inputs
@@ -286,6 +292,7 @@ jobs:
           restore-keys: foundation-dev-pnpm-v2-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore source file times
         run: python3 tooling/cargo-mtimes.py restore services/catalyst/target
+      - uses: ./.github/actions/sccache-env
       - name: Start the API and web app without upstream data
         env:
           SCCACHE_GHA_ENABLED: 'true'

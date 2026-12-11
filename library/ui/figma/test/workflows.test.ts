@@ -1775,15 +1775,16 @@ describe('when the Figma capture lives in figma-design-system', () => {
   })
 
   it('should check the lock digests before installing, and the built gallery after building it', () => {
-    const steps = runs('library')
-    const digests = steps.findIndex((run) => run === 'node figma/lock-digests.mjs')
-    const install = steps.findIndex((run) => run.startsWith('pnpm install'))
-    const build = steps.findIndex((run) => run === 'pnpm review:build')
-    const check = steps.findIndex((run) =>
+    const checkSteps = runs('library-checks')
+    const digests = checkSteps.findIndex((run) => run === 'node figma/lock-digests.mjs')
+    const checkInstall = checkSteps.findIndex((run) => run.startsWith('pnpm install'))
+    const buildSteps = runs('library')
+    const build = buildSteps.findIndex((run) => run === 'pnpm review:build')
+    const check = buildSteps.findIndex((run) =>
       run.startsWith('node figma/review/scripts/check-build.mjs')
     )
     expect(digests).toBeGreaterThanOrEqual(0)
-    expect(digests).toBeLessThan(install)
+    expect(digests).toBeLessThan(checkInstall)
     expect(check).toBeGreaterThan(build)
   })
 
@@ -1796,7 +1797,7 @@ describe('when the Figma capture lives in figma-design-system', () => {
   })
 
   it('should run no check that needs the capture in this repository', () => {
-    const all = [...runs('key-guard'), ...runs('library')].join('\n')
+    const all = [...runs('key-guard'), ...runs('library-checks'), ...runs('library')].join('\n')
     for (const command of [
       'figma diff',
       'figma guard',
@@ -1809,8 +1810,8 @@ describe('when the Figma capture lives in figma-design-system', () => {
   })
 
   it('should check the mappings against the tracked manifest only, never against the capture', () => {
-    const checks = [...runs('key-guard'), ...runs('library')].filter((run) =>
-      run.includes('check-mappings')
+    const checks = [...runs('key-guard'), ...runs('library-checks'), ...runs('library')].filter(
+      (run) => run.includes('check-mappings')
     )
 
     expect(checks).toEqual(['pnpm --silent figma check-mappings --mapping-only'])

@@ -1,0 +1,5 @@
+name: Export GitHub Actions cache environment for sccache
+description: Exposes ACTIONS_CACHE_URL, ACTIONS_RESULTS_URL, and ACTIONS_RUNTIME_TOKEN to subsequent shell steps so container-baked sccache can use the GitHub Actions cache backend with zero downloads.
+runs:
+  using: node24
+  main: index.js

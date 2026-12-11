@@ -284,6 +284,7 @@ jobs:
         run: |
           python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" restore target
           mkdir -p target/cargo-messages
+      - uses: ./.github/actions/sccache-env
       - name: Test the texture decoder boundaries
         run: |
           if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
@@ -964,6 +965,7 @@ jobs:
         run: |
           python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" restore target
           mkdir -p target/cargo-messages
+      - uses: ./.github/actions/sccache-env
       - name: Run Clippy checks
         run: |
           if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
