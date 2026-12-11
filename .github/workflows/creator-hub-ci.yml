@@ -234,11 +234,10 @@ jobs:
             pnpm --dir packages/creator-hub run test:shared
             pnpm --dir packages/creator-hub run test:renderer
           ) & p2=$!
-          (cd packages/inspector && node ../../scripts/rolldown.js vitest run) & p3=$!
           status=0
           wait "$p1" || status=1
           wait "$p2" || status=1
-          wait "$p3" || status=1
+          (cd packages/inspector && node ../../scripts/rolldown.js vitest run) || status=1
           exit "$status"
       - name: Upload build artifacts for E2E
         if: needs.changes.outputs.e2e == 'true'

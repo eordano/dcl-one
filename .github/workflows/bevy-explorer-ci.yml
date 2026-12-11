@@ -247,6 +247,13 @@ jobs:
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Activate pre-vendored crates when Cargo.lock matches
+        run: |
+          if [ -f /opt/bevy-cargo-vendor.lock.sha256 ] && [ "$(sha256sum Cargo.lock | awk '{print $1}')" = "$(cat /opt/bevy-cargo-vendor.lock.sha256)" ]; then
+            mkdir -p "$HOME/.cargo"
+            cp /opt/bevy-cargo-vendor/config.toml "$HOME/.cargo/config.toml"
+            echo "Using pre-vendored Bevy crates from /opt/bevy-cargo-vendor"
+          fi
       - name: Identify the upstream commits
         id: bases
         working-directory: .
@@ -280,6 +287,16 @@ jobs:
       - name: Let the v8 build script restore its library after a partial cache match
         if: steps.target-cache.outputs.cache-hit != 'true'
         run: python3 "$GITHUB_WORKSPACE/tooling/bevy-target-cache.py" v8-guard target
+      - name: Seed target from Crane Bevy artifacts on cold cache miss
+        run: |
+          if [ ! -d target/ci-test/deps ] && [ -f /opt/bevy-crane-artifacts/target.tar.zst ] && [ -f /opt/bevy-cargo-vendor.lock.sha256 ] && [ "$(sha256sum Cargo.lock | awk '{print $1}')" = "$(cat /opt/bevy-cargo-vendor.lock.sha256)" ]; then
+            mkdir -p target
+            if [ -e /opt/bevy-crane-artifacts/target.tar.zst.prev ]; then
+              tar --zstd -xf "$(readlink -f /opt/bevy-crane-artifacts/target.tar.zst.prev)" -C target
+            fi
+            tar --zstd -xf /opt/bevy-crane-artifacts/target.tar.zst -C target
+            echo "Seeded rendering/bevy-explorer/source/target from Crane /opt/bevy-crane-artifacts"
+          fi
       - name: Restore the path dependencies' cached file times
         run: |
           python3 "$GITHUB_WORKSPACE/tooling/bevy-mtimes.py" restore target
@@ -932,6 +949,13 @@ jobs:
       SCCACHE_IDLE_TIMEOUT: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Activate pre-vendored crates when Cargo.lock matches
+        run: |
+          if [ -f /opt/bevy-cargo-vendor.lock.sha256 ] && [ "$(sha256sum Cargo.lock | awk '{print $1}')" = "$(cat /opt/bevy-cargo-vendor.lock.sha256)" ]; then
+            mkdir -p "$HOME/.cargo"
+            cp /opt/bevy-cargo-vendor/config.toml "$HOME/.cargo/config.toml"
+            echo "Using pre-vendored Bevy crates from /opt/bevy-cargo-vendor"
+          fi
       - name: Identify the upstream commits
         id: bases
         working-directory: .

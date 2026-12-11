@@ -118,29 +118,17 @@ jobs:
       CATALYST_TEST_DOC_SHARD: '2'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CARGO_UNSTABLE_CODEGEN_BACKEND: 'true'
       FOUNDATION_DEV_STARTUP_TIMEOUT: '120'
       FOUNDATION_DEV_DISPOSABLE_POSTGRES: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Activate Cranelift toolchain and pre-vendored crates
+      - name: Activate pre-vendored crates when Cargo.lock matches
         run: |
-          echo "/opt/rust-cranelift/bin" >> "$GITHUB_PATH"
-          mkdir -p "$HOME/.cargo"
-          : > "$HOME/.cargo/config.toml"
           if [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
+            mkdir -p "$HOME/.cargo"
             cp /opt/cargo-vendor/config.toml "$HOME/.cargo/config.toml"
             echo "Using pre-vendored Cargo crates from /opt/cargo-vendor"
           fi
-          cat >> "$HOME/.cargo/config.toml" <<'EOF'
-
-          [profile.dev]
-          codegen-backend = "llvm"
-          [profile.dev.package."*"]
-          codegen-backend = "cranelift"
-          [profile.dev.package.rind]
-          codegen-backend = "llvm"
-          EOF
       - name: Verify the exact public ENet source pin
         if: matrix.shard == 1
         run: python3 tooling/enet-provenance.py
@@ -151,9 +139,16 @@ jobs:
           RUSTUP_HOME: /dev/null
         with:
           workspaces: services/catalyst
-          shared-key: dev-tests-cranelift-v1-${{ hashFiles('flake.lock') }}
+          shared-key: dev-tests-v3-${{ hashFiles('flake.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' && github.run_attempt == '1' && matrix.shard == 1 }}
           cache-on-failure: true
+      - name: Seed target from Crane dev deps on cold cache miss
+        run: |
+          if [ ! -d services/catalyst/target/debug/deps ] && [ -f /opt/catalyst-dev-deps/target.tar.zst ] && [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
+            mkdir -p services/catalyst/target
+            tar --zstd -xf /opt/catalyst-dev-deps/target.tar.zst -C services/catalyst/target
+            echo "Seeded services/catalyst/target from Crane /opt/catalyst-dev-deps/target.tar.zst"
+          fi
       - name: Guard rusty_v8 build script after partial cache match
         run: |
           if [ -d services/catalyst/target/debug/deps ] && [ "${{ steps.deps.outputs.cache-hit }}" != true ] && ! compgen -G 'services/catalyst/target/debug/gn_out/obj/*rusty_v8*' > /dev/null; then
@@ -163,7 +158,7 @@ jobs:
       - name: Run backend tests with PostgreSQL and isolated NATS
         env:
           SCCACHE_GHA_ENABLED: 'true'
-          SCCACHE_GHA_VERSION: dcl-dev-rust-cranelift-v1
+          SCCACHE_GHA_VERSION: dcl-dev-rust-v3
           SCCACHE_IDLE_TIMEOUT: '0'
         run: |
           if sccache --start-server; then
@@ -223,6 +218,13 @@ jobs:
           shared-key: dev-clippy-v2-${{ matrix.mode }}-${{ hashFiles('flake.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
           cache-on-failure: true
+      - name: Seed target-clippy from Crane dev deps on cold cache miss
+        run: |
+          if [ ! -d services/catalyst/target-clippy/debug/deps ] && [ -f /opt/catalyst-dev-deps/target.tar.zst ] && [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
+            mkdir -p services/catalyst/target-clippy
+            tar --zstd -xf /opt/catalyst-dev-deps/target.tar.zst -C services/catalyst/target-clippy
+            echo "Seeded services/catalyst/target-clippy from Crane /opt/catalyst-dev-deps/target.tar.zst"
+          fi
       - uses: ./.github/actions/sccache-env
       - name: Run clippy
         env:
@@ -255,29 +257,17 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CARGO_UNSTABLE_CODEGEN_BACKEND: 'true'
       FOUNDATION_DEV_STARTUP_TIMEOUT: '1800'
       FOUNDATION_PLAY_WAIT_SECONDS: '1800'
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Enable Cranelift and pre-vendored crates when Cargo.lock matches
+      - name: Activate pre-vendored crates when Cargo.lock matches
         run: |
-          echo "/opt/rust-cranelift/bin" >> "$GITHUB_PATH"
-          mkdir -p "$HOME/.cargo"
-          : > "$HOME/.cargo/config.toml"
           if [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
+            mkdir -p "$HOME/.cargo"
             cp /opt/cargo-vendor/config.toml "$HOME/.cargo/config.toml"
           fi
-          cat >> "$HOME/.cargo/config.toml" <<'EOF'
-
-          [profile.dev]
-          codegen-backend = "llvm"
-          [profile.dev.package."*"]
-          codegen-backend = "cranelift"
-          [profile.dev.package.rind]
-          codegen-backend = "llvm"
-          EOF
       - name: Fetch embedded assets from Git LFS
         run: git lfs pull --include="$ERROR_PAGE_LFS,library/ui/apps/sites/assets/**" --exclude=''
       - name: Identify Rust build inputs
@@ -293,10 +283,16 @@ jobs:
             services/catalyst/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: foundation-dev-v4-smoke-cranelift-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-${{ hashFiles('services/catalyst/Cargo.lock') }}-${{ steps.rust-inputs.outputs.source }}
+          key: foundation-dev-v5-smoke-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-${{ hashFiles('services/catalyst/Cargo.lock') }}-${{ steps.rust-inputs.outputs.source }}
           restore-keys: |
-            foundation-dev-v4-smoke-cranelift-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-${{ hashFiles('services/catalyst/Cargo.lock') }}-
-            foundation-dev-v4-smoke-cranelift-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-
+            foundation-dev-v5-smoke-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-${{ hashFiles('services/catalyst/Cargo.lock') }}-
+            foundation-dev-v5-smoke-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'services/catalyst/rust-toolchain.toml') }}-
+      - name: Seed target from Crane dev deps on cold cache miss
+        run: |
+          if [ ! -d services/catalyst/target/debug/deps ] && [ -f /opt/catalyst-dev-deps/target.tar.zst ] && [ -f /opt/cargo-vendor.lock.sha256 ] && [ "$(sha256sum services/catalyst/Cargo.lock | awk '{print $1}')" = "$(cat /opt/cargo-vendor.lock.sha256)" ]; then
+            mkdir -p services/catalyst/target
+            tar --zstd -xf /opt/catalyst-dev-deps/target.tar.zst -C services/catalyst/target
+          fi
       - name: Restore the pnpm store
         id: pnpm-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -310,7 +306,7 @@ jobs:
       - name: Start the API and web app without upstream data
         env:
           SCCACHE_GHA_ENABLED: 'true'
-          SCCACHE_GHA_VERSION: dcl-dev-smoke-cranelift-v1
+          SCCACHE_GHA_VERSION: dcl-dev-rust-v3
           SCCACHE_IDLE_TIMEOUT: '0'
         run: |
           if sccache --start-server; then export RUSTC_WRAPPER=sccache; fi
