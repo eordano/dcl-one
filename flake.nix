@@ -56,11 +56,11 @@
             inherit (self.packages.${system}) catalyst;
             revision = self.rev or self.dirtyRev or "unversioned";
           }
-          // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") ({
             inherit bevy-explorer;
             bevy-explorer-deps = bevy-explorer.deps;
             bevy-explorer-bevy = bevy-explorer.bevy;
-          });
+          } // import ./infra/containers/ci-images.nix { inherit (rust) pkgs; }));
 
       checks.x86_64-linux.dev-service = import ./infra/dev/service-test {
         pkgs = import nixpkgs { system = "x86_64-linux"; overlays = [ pnpmOverlay ]; };

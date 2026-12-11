@@ -1,0 +1,151 @@
+name: CI images
+# Builds and publishes the Nix-built CI container images to GHCR (zstd-compressed, multi-layered).
+# Downstream workflows run inside these images directly so jobs skip install-nix, cache-nix-action,
+# apt-get, rustup, sccache, clang, protoc, wasm-bindgen, CEF and browser installs.
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and push even if the content-addressed tag already exists
+        type: boolean
+        default: false
+  schedule:
+    # Weekly rebuild keeps the GHCR tags warm and refreshed.
+    - cron: '0 4 * * 0'
+  push:
+    branches: [main]
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'infra/containers/ci-images.nix'
+      - 'infra/packages/bevy-explorer-native.nix'
+      - 'infra/packages/librusty-v8.nix'
+      - 'services/catalyst/rust-toolchain.toml'
+      - '.github/workflows/ci-images.yml'
+      - 'tooling/ci-image-tag.py'
+  pull_request:
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'infra/containers/ci-images.nix'
+      - 'infra/packages/bevy-explorer-native.nix'
+      - 'infra/packages/librusty-v8.nix'
+      - 'services/catalyst/rust-toolchain.toml'
+      - '.github/workflows/ci-images.yml'
+      - 'tooling/ci-image-tag.py'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ci-images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build CI image (${{ matrix.role }})
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [web, rust, bevy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Reserve disk space for Nix image build
+        if: runner.environment == 'github-hosted'
+        run: |
+          avail=$(df --output=avail -BG / | tail -n 1 | tr -dc 0-9)
+          if [ "${avail:-0}" -le 65 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup
+          fi
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compute content-addressed image reference
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          role="${{ matrix.role }}"
+          tag=$(python3 tooling/ci-image-tag.py tag "$role")
+          ref=$(python3 tooling/ci-image-tag.py ref "$role")
+          resolved=$(python3 tooling/ci-image-tag.py resolve "$role" | cut -d= -f2-)
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          latest="ghcr.io/${owner}/dcl-one-ci-${role}:latest"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "Target image: $ref"
+          if [ "${{ inputs.force }}" != "true" ] && [ "$resolved" = "$ref" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Image $ref already exists in GHCR; skipping rebuild."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: ./.github/actions/install-nix
+        if: steps.meta.outputs.exists != 'true'
+
+      - name: Build Nix image streamer and skopeo
+        if: steps.meta.outputs.exists != 'true'
+        run: |
+          nix build ".#ci-image-${{ matrix.role }}-stream" -o .cache/ci-image-stream -L
+          nix build .#image-tools -o .cache/image-tools
+
+      - name: Load image into local Docker and smoke-test it
+        if: steps.meta.outputs.exists != 'true'
+        run: |
+          .cache/ci-image-stream | docker load
+          docker run --rm "dcl-one-ci-${{ matrix.role }}:nix" bash -euo pipefail -c '
+            id
+            node --version
+            pnpm --version
+            python3 --version
+            git --version
+            rg --version
+            if [ "${{ matrix.role }}" = rust ]; then
+              rustc --version
+              cargo --version
+              mold --version
+              sccache --version
+              postgres --version
+              nats-server --version
+            elif [ "${{ matrix.role }}" = bevy ]; then
+              rustc --version
+              /opt/rust-wasm/bin/rustc --version
+              wasm-bindgen --version
+              wasm-opt --version
+              clang --version
+              mold --version
+              sccache --version
+              test -d "$CEF_PATH"
+              test -f "$RUSTY_V8_ARCHIVE"
+            fi
+          '
+
+      - name: Push zstd-compressed image to GHCR
+        if: >-
+          steps.meta.outputs.exists != 'true' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: |
+          SKOPEO=".cache/image-tools/bin/skopeo"
+          "$SKOPEO" copy \
+            --format oci \
+            --dest-creds "${GHCR_ACTOR}:${GHCR_TOKEN}" \
+            --dest-compress \
+            --dest-compress-format zstd \
+            --dest-compress-level 3 \
+            "docker-daemon:dcl-one-ci-${{ matrix.role }}:nix" \
+            "docker://${{ steps.meta.outputs.ref }}"
+          if [ "$GITHUB_REF" = "refs/heads/main" ] || [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            "$SKOPEO" copy \
+              --src-creds "${GHCR_ACTOR}:${GHCR_TOKEN}" \
+              --dest-creds "${GHCR_ACTOR}:${GHCR_TOKEN}" \
+              "docker://${{ steps.meta.outputs.ref }}" \
+              "docker://${{ steps.meta.outputs.latest }}"
+          fi
