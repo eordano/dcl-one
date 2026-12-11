@@ -3,12 +3,13 @@
 # wasm-bindgen, CEF, browser, pnpm store and crates.io downloads in GitHub Actions.
 #
 # Each image includes:
+# - Pre-warmed, live single-user Nix store + registered /nix/var/nix/db/db.sqlite + locked flake inputs
 # - nix-ld at /lib64/ld-linux-x86-64.so.2 so GitHub's /__e/node24 and npm native addons work cleanly
 # - Git LFS filter configured in /etc/gitconfig so `git lfs pull` materializes files out of the box
 # - Chromium wrapped with --no-sandbox --disable-dev-shm-usage for unprivileged Docker runners
-# - Pre-filled pnpm content-addressed store (/home/runner/.pnpm-store) from the flake's pinned hashes
+# - Pre-filled writable pnpm content-addressed store (/home/runner/.pnpm-store) in web image
 # - Nightly Cranelift codegen backend (/opt/rust-cranelift) + mold + sccache for fast Rust dev/test builds
-{ pkgs, catalystVendorDir }:
+{ pkgs, flakeInputs, catalystVendorDir, catalystCargoArtifacts, bevyVendorDir, bevySources, bevyCargoArtifacts, sitesPnpmDeps, uiGalleryPnpmDeps, imageTools }:
 let
   inherit (pkgs) lib;
   root = ../..;
@@ -47,27 +48,6 @@ let
     exec ${lib.getExe python3Ci} "$root/tooling/dev.py" "$@"
   '';
 
-  # Read the already-maintained fetchPnpmDeps SRI hashes from sites.nix and ui-gallery.nix
-  # so ci-images.nix introduces zero duplicate lockfile hashes.
-  extractPnpmHash = path:
-    let m = builtins.match ".*hash = \"(sha256-[^\"]+)\";.*" (builtins.readFile path);
-    in assert m != null; builtins.head m;
-
-  mkPnpmDeps = name: dir: hashPath:
-    pkgs.fetchPnpmDeps {
-      pname = "ci-pnpm-${name}";
-      pnpm = pnpm24;
-      src = lib.fileset.toSource {
-        root = dir;
-        fileset = lib.fileset.unions (map (p: dir + p) [ /package.json /pnpm-lock.yaml /pnpm-workspace.yaml ]);
-      };
-      fetcherVersion = 4;
-      hash = extractPnpmHash hashPath;
-    };
-
-  sitesPnpmDeps = mkPnpmDeps "sites" (root + /apps/sites) ../packages/sites.nix;
-  uiPnpmDeps = mkPnpmDeps "ui" (root + /library/ui) ../packages/ui-gallery.nix;
-
   # Merge pnpm v11 content-addressed stores + SQLite package_index into /home/runner/.pnpm-store.
   mkPnpmStore = name: depsList:
     pkgs.runCommand "ci-pnpm-store-${name}" { nativeBuildInputs = [ pkgs.gnutar pkgs.zstd pkgs.sqlite pkgs.gnused ]; } ''
@@ -84,7 +64,7 @@ let
       chmod -R u+w "$store"
     '';
 
-  pnpmStoreWeb = mkPnpmStore "web" [ sitesPnpmDeps uiPnpmDeps ];
+  pnpmStoreWeb = mkPnpmStore "web" [ sitesPnpmDeps uiGalleryPnpmDeps ];
 
   # Standard POSIX + GitHub Actions userland shared by all CI images.
   basePackages = with pkgs; [
@@ -115,12 +95,14 @@ let
     openssh
     cacert
     tzdata
+    nix
     nix-ld
   ];
 
-  # Accounts matching GitHub-hosted Ubuntu's `runner` (UID 1001) + system gitconfig with LFS filters.
+  # Accounts matching GitHub-hosted Ubuntu's `runner` (UID 1001), system gitconfig with LFS filters,
+  # and single-user Nix config so `nix build` / `nix eval` reuse the pre-warmed /nix/store out of the box.
   accounts = pkgs.runCommand "ci-container-accounts" { } ''
-    mkdir -p "$out/etc"
+    mkdir -p "$out/etc/nix" "$out/etc/fonts/conf.d"
     cat > "$out/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/bash
 runner:x:1001:1001:Runner:/home/runner:/bin/bash
@@ -140,11 +122,39 @@ EOF
 	process = git-lfs filter-process
 	required = true
 EOF
+    cat > "$out/etc/nix/nix.conf" <<'EOF'
+experimental-features = nix-command flakes
+sandbox = false
+filter-syscalls = false
+build-users-group =
+substituters = https://cache.nixos.org
+trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+EOF
+    cat > "$out/etc/fonts/conf.d/00-ci-sans.conf" <<'EOF'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <alias>
+    <family>sans-serif</family>
+    <prefer><family>Liberation Sans</family></prefer>
+  </alias>
+  <alias>
+    <family>serif</family>
+    <prefer><family>Liberation Serif</family></prefer>
+  </alias>
+  <alias>
+    <family>monospace</family>
+    <prefer><family>Liberation Mono</family></prefer>
+  </alias>
+</fontconfig>
+EOF
   '';
 
   # Fontconfig configuration for headless Chromium / Playwright rendering.
+  # Liberation matches Arial/Times/Courier metrics (Ubuntu default); Inter matches the UI library.
+  # Avoid DejaVu Sans (significantly wider than Arial/Inter, causing tight-width browser test overflows).
   fontconfigEtc = pkgs.makeFontsConf {
-    fontDirectories = [ pkgs.dejavu_fonts pkgs.liberation_ttf ];
+    fontDirectories = [ pkgs.liberation_ttf pkgs.inter ];
   };
 
   # Shared dynamic libraries for nix-ld (GitHub Actions /__e/node*, npm native addons, etc.).
@@ -161,12 +171,12 @@ EOF
     chromedriver
     dbus
     fontconfig
-    dejavu_fonts
     liberation_ttf
+    inter
   ];
 
-  # Libraries already in the Chromium closure, exposed to nix-ld so npm-downloaded Electron /
-  # Playwright / sharp binaries run inside the container with zero extra image bytes.
+  # Libraries already in the Chromium closure (+ Electron's libudev/X11/GPU deps), exposed to nix-ld
+  # so npm-downloaded Electron / Playwright / sharp binaries run inside the container natively.
   browserLdLibs = with pkgs; [
     glib.out
     nss
@@ -175,6 +185,7 @@ EOF
     at-spi2-atk
     cups.lib
     dbus.lib
+    udev
     libdrm
     gtk3
     pango.out
@@ -185,11 +196,16 @@ EOF
     expat
     libx11
     libxcomposite
+    libxcursor
     libxdamage
     libxext
     libxfixes
+    libxi
     libxrandr
+    libxshmfence
     libxcb
+    mesa
+    wayland
   ];
 
   browserEnv = [
@@ -202,14 +218,26 @@ EOF
     "FONTCONFIG_FILE=${fontconfigEtc}"
   ];
 
-  mkCiImage = { name, packages, extraEnv ? [ ], extraLdLibs ? [ ], extraSetup ? "" }:
+  mkCiImage = { name, packages, nixPrewarm ? [ ], extraEnv ? [ ], extraLdLibs ? [ ], extraSetup ? "" }:
     let
       ldPath = lib.makeLibraryPath (baseLdLibs ++ extraLdLibs);
+      # Pin pre-warmed store paths (flake inputs, stdenv, pnpmDeps, toolchains, vendored crates)
+      # into /nix/store and register the full container closure in /nix/var/nix/db/db.sqlite.
+      prewarmList = flakeInputs ++ nixPrewarm;
+      nixPrewarmRoots = pkgs.runCommand "ci-nix-prewarm-${name}" { } ''
+        mkdir -p "$out/nix/var/nix/gcroots/ci"
+        ${lib.concatImapStringsSep "\n" (i: p: ''ln -s "${p}" "$out/nix/var/nix/gcroots/ci/root-${toString i}"'') prewarmList}
+      '';
+      allContents = basePackages ++ packages ++ [ accounts nixPrewarmRoots ];
+      nixClosure = pkgs.closureInfo {
+        rootPaths = allContents ++ [ locales pkgs.tzdata pkgs.glibc pkgs.cacert pkgs.nix-ld ] ++ extraLdLibs ++ prewarmList;
+      };
       envList = [
         "PATH=/bin:/usr/bin"
         "HOME=/home/runner"
         "USER=runner"
         "DCL_CI_IMAGE=1"
+        "NIX_REMOTE=local"
         "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
         "NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
         "LOCALE_ARCHIVE=${locales}/lib/locale/locale-archive"
@@ -226,10 +254,11 @@ EOF
       args = {
         inherit name;
         tag = "nix";
-        contents = basePackages ++ packages ++ [ accounts ];
+        contents = allContents;
         maxLayers = 120;
         extraCommands = ''
           mkdir -p usr/bin lib lib64 tmp var/tmp root home/runner etc/ssl/certs run/current-system/sw/share/nix-ld/lib
+          mkdir -p nix/store nix/var/nix/db nix/var/nix/profiles nix/var/nix/gcroots/auto nix/var/log/nix
           chmod 1777 tmp var/tmp
           ln -sf /bin/bash usr/bin/bash
           ln -sf /bin/env usr/bin/env
@@ -241,10 +270,14 @@ EOF
           ln -sf ${pkgs.nix-ld}/libexec/nix-ld lib/ld-linux-x86-64.so.2
           ln -sf ${pkgs.glibc}/lib/ld-linux-x86-64.so.2 run/current-system/sw/share/nix-ld/lib/ld.so
           ln -sf ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt etc/ssl/certs/ca-certificates.crt
+          NIX_CONF_DIR=/dev/null NIX_STATE_DIR="$PWD/nix/var/nix" NIX_LOG_DIR="$PWD/nix/var/log/nix" NIX_STORE_DIR="/nix/store" NIX_REMOTE=local ${pkgs.nix}/bin/nix-store --init
+          NIX_CONF_DIR=/dev/null NIX_STATE_DIR="$PWD/nix/var/nix" NIX_LOG_DIR="$PWD/nix/var/log/nix" NIX_STORE_DIR="/nix/store" NIX_REMOTE=local ${pkgs.nix}/bin/nix-store --load-db < ${nixClosure}/registration
           ${extraSetup}
         '';
         fakeRootCommands = ''
-          chown -R 1001:1001 home/runner
+          chown -hR 1001:1001 home/runner nix/var/nix nix/var/log/nix
+          chown 1001:1001 nix/store
+          chmod 0775 nix/store
         '';
         config = {
           User = "1001:1001";
@@ -288,7 +321,7 @@ EOF
     printf '%s\n' "${catalystLockSha}" > "$out/opt/cargo-vendor.lock.sha256"
   '';
 
-  # 1. Web / UI / Creator Hub / Structure / Guards image (with writable pre-filled pnpm store + gcc for node-gyp).
+  # 1. Web / UI / Creator Hub / Structure / Guards image (with writable pre-filled pnpm store, gcc, pre-warmed Nix store).
   web = mkCiImage {
     name = "dcl-one-ci-web";
     packages = [
@@ -299,6 +332,12 @@ EOF
       pkgs.protobuf
       pkgs.taplo
     ] ++ browserPackages;
+    nixPrewarm = [
+      pkgs.stdenv
+      pkgs.pnpmConfigHook
+      pkgs.nodejs-slim_24
+      uiGalleryPnpmDeps
+    ];
     extraSetup = ''
       mkdir -p home/runner/.pnpm-store
       cp -r --no-preserve=mode,ownership ${pnpmStoreWeb}/home/runner/.pnpm-store/. home/runner/.pnpm-store/
@@ -319,6 +358,7 @@ EOF
       pkgs.mold
       pkgs.sccache
       pkgs.cargo-machete
+      pkgs.cargo-deny
       pkgs.stdenv.cc
       pkgs.binutils
       pkgs.clang
@@ -341,6 +381,15 @@ EOF
       foundationDev
       catalystVendorLayer
     ];
+    nixPrewarm = [
+      pkgs.stdenv
+      rustStable
+      rustCranelift
+      catalystVendorDir
+      catalystCargoArtifacts
+      pkgs.cargo-deny
+      imageTools
+    ];
     extraSetup = ''
       mkdir -p opt
       ln -sf ${rustCranelift} opt/rust-cranelift
@@ -358,11 +407,12 @@ EOF
     ];
   };
 
-  # 3. Complete Bevy Explorer Native + WASM + Cranelift image (all Linux deps, clang 21, V8, CEF, Vulkan, WASM).
+  # 3. Complete Bevy Explorer Native + WASM + Cranelift + Crane pre-compiled Bevy deps image.
   bevyDevOutputs = map (p: lib.getDev p) native.libraries;
   bevyLibOutputs = map (p: lib.getLib p) native.libraries;
   bevyPkgConfig = lib.makeSearchPath "lib/pkgconfig" bevyDevOutputs
     + ":" + lib.makeSearchPath "share/pkgconfig" bevyDevOutputs;
+  bevyLockSha = builtins.hashFile "sha256" ../../rendering/bevy-explorer/source/Cargo.lock;
   bevy = mkCiImage {
     name = "dcl-one-ci-bevy";
     packages = [
@@ -381,6 +431,15 @@ EOF
       corepackShim
       pkgs.mesa
     ] ++ native.tools ++ native.libraries ++ bevyDevOutputs ++ browserPackages;
+    nixPrewarm = [
+      pkgs.stdenv
+      rustStable
+      rustCranelift
+      rustWasm
+      bevyVendorDir
+      bevySources
+      bevyCargoArtifacts
+    ];
     extraLdLibs = bevyLibOutputs ++ browserLdLibs ++ [
       pkgs.mesa
       pkgs.vulkan-loader
@@ -391,6 +450,10 @@ EOF
       mkdir -p opt
       ln -sf ${rustWasm} opt/rust-wasm
       ln -sf ${rustCranelift} opt/rust-cranelift
+      ln -sf ${bevyVendorDir} opt/bevy-cargo-vendor
+      ln -sf ${bevySources} opt/bevy-sources
+      ln -sf ${bevyCargoArtifacts} opt/bevy-crane-artifacts
+      printf '%s\n' "${bevyLockSha}" > opt/bevy-cargo-vendor.lock.sha256
     '';
     extraEnv = browserEnv ++ [
       "CC=${pkgs.llvmPackages_21.clang}/bin/clang"

@@ -18,12 +18,16 @@ on:
       - 'flake.nix'
       - 'flake.lock'
       - 'infra/containers/ci-images.nix'
+      - 'infra/packages/bevy-explorer.nix'
       - 'infra/packages/bevy-explorer-native.nix'
+      - 'infra/packages/catalyst.nix'
       - 'infra/packages/librusty-v8.nix'
       - 'infra/packages/sites.nix'
       - 'infra/packages/ui-gallery.nix'
       - 'services/catalyst/rust-toolchain.toml'
       - 'services/catalyst/Cargo.lock'
+      - 'rendering/bevy-explorer/source/Cargo.lock'
+      - 'rendering/bevy-explorer/patches/**'
       - '.github/workflows/ci-images.yml'
       - 'tooling/ci-image-tag.py'
   pull_request:
@@ -31,12 +35,16 @@ on:
       - 'flake.nix'
       - 'flake.lock'
       - 'infra/containers/ci-images.nix'
+      - 'infra/packages/bevy-explorer.nix'
       - 'infra/packages/bevy-explorer-native.nix'
+      - 'infra/packages/catalyst.nix'
       - 'infra/packages/librusty-v8.nix'
       - 'infra/packages/sites.nix'
       - 'infra/packages/ui-gallery.nix'
       - 'services/catalyst/rust-toolchain.toml'
       - 'services/catalyst/Cargo.lock'
+      - 'rendering/bevy-explorer/source/Cargo.lock'
+      - 'rendering/bevy-explorer/patches/**'
       - '.github/workflows/ci-images.yml'
       - 'tooling/ci-image-tag.py'
 
@@ -55,8 +63,9 @@ jobs:
       fail-fast: false
       matrix:
         role: [web, rust, bevy]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: >-
+      ${{ matrix.role == 'bevy' && (vars.RUNNER_LINUX_X86_UBUNTU_24_04_16CORE || 'ubuntu-24.04-16core') || 'ubuntu-24.04' }}
+    timeout-minutes: 60
     steps:
       - name: Reserve disk space for Nix image build
         if: runner.environment == 'github-hosted'
@@ -106,6 +115,9 @@ jobs:
           .cache/ci-image-stream | docker load
           docker run --rm "dcl-one-ci-${{ matrix.role }}:nix" bash -euo pipefail -c '
             id
+            nix --version
+            test "$(nix path-info --all | wc -l)" -gt 50
+            nix eval --expr "1 + 1"
             node --version
             pnpm --version
             python3 --version

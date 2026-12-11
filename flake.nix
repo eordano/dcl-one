@@ -62,7 +62,15 @@
             bevy-explorer-bevy = bevy-explorer.bevy;
           } // import ./infra/containers/ci-images.nix {
             inherit (rust) pkgs;
+            flakeInputs = [ nixpkgs rust-overlay crane ];
             catalystVendorDir = self.packages.${system}.catalyst.cargoVendorDir;
+            catalystCargoArtifacts = self.packages.${system}.catalyst.cargoArtifacts;
+            bevyVendorDir = bevy-explorer.cargoVendorDir;
+            bevySources = bevy-explorer.sources;
+            bevyCargoArtifacts = bevy-explorer.bevy;
+            sitesPnpmDeps = self.packages.${system}.sites.pnpmDeps;
+            uiGalleryPnpmDeps = self.packages.${system}.ui-gallery.pnpmDeps;
+            imageTools = self.packages.${system}.image-tools;
           }));
 
       checks.x86_64-linux.dev-service = import ./infra/dev/service-test {

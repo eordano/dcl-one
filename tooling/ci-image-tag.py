@@ -23,6 +23,7 @@ INPUTS = {
         'flake.nix',
         'flake.lock',
         'infra/containers/ci-images.nix',
+        'infra/packages/catalyst.nix',
         'infra/packages/librusty-v8.nix',
         'services/catalyst/rust-toolchain.toml',
         'services/catalyst/Cargo.lock',
@@ -31,6 +32,7 @@ INPUTS = {
         'flake.nix',
         'flake.lock',
         'infra/containers/ci-images.nix',
+        'infra/packages/bevy-explorer.nix',
         'infra/packages/bevy-explorer-native.nix',
         'infra/packages/librusty-v8.nix',
         'services/catalyst/rust-toolchain.toml',
@@ -48,18 +50,14 @@ def tag_for(role: str, root: Path = ROOT) -> str:
         if not path.is_file():
             raise SystemExit(f'missing CI image input: {rel}')
         hasher.update(rel.encode('utf-8') + b'\0')
-        if rel == 'rendering/bevy-explorer/source/Cargo.lock':
-            # Only the v8 and cef-dll-sys pins in Cargo.lock feed bevy-explorer-native.nix.
-            import tomllib
-            lock = tomllib.loads(path.read_text(encoding='utf-8'))
-            pins = sorted(
-                f"{p['name']}={p['version']}"
-                for p in lock.get('package', [])
-                if p.get('name') in ('v8', 'cef-dll-sys')
-            )
-            hasher.update('\n'.join(pins).encode('utf-8') + b'\0')
-        else:
-            hasher.update(path.read_bytes() + b'\0')
+        hasher.update(path.read_bytes() + b'\0')
+    if role == 'bevy':
+        patches_dir = root / 'rendering/bevy-explorer/patches'
+        if patches_dir.is_dir():
+            for patch_file in sorted(patches_dir.rglob('*')):
+                if patch_file.is_file():
+                    hasher.update(patch_file.relative_to(root).as_posix().encode('utf-8') + b'\0')
+                    hasher.update(patch_file.read_bytes() + b'\0')
     return hasher.hexdigest()[:12]
 
 
